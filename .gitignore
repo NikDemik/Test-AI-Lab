@@ -1,0 +1,43 @@
+# Test AI Lab — локальные настройки и результаты
+/launcher.json
+/.lab.lock
+/manual/
+/results/
+/checks/
+
+# Запуски и отчёты при нестандартном --out
+runs/
+summary.csv
+limits.md
+.cache/
+*.log
+*.tmp
+
+# Модели, незавершённые загрузки и файлы с ошибкой SHA-256
+*.basalt
+*.basalt.*.part
+*.basalt.*.lock
+*.basalt.*.bad
+
+# Python и локальные окружения
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
+
+# Локальные файлы Windows и редакторов
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/

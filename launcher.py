@@ -1,0 +1,653 @@
+"""Небольшой Windows-интерфейс для одиночных запусков Test AI Lab."""
+import ctypes
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import webbrowser
+
+import lab
+import manual_args
+from download_dialog import DownloadDialog
+
+VERSION = "1.1"
+APP_ID = "TestAILab.Launcher"
+ICON = lab.ROOT / "test-ai-lab.ico"
+
+PREFS = lab.ROOT / "launcher.json"
+OUTPUT = lab.ROOT / "manual"
+SUITES = {
+    "Контекст · все 12 заданий": "all",
+    "Поиск факта · NIAH · 4 задания": "NIAH",
+    "Связи между фактами · MH · 4 задания": "MH",
+    "Выполнение инструкций · IF · 4 задания": "IF",
+    "Быстрая проверка запуска": "probe",
+}
+SIZES = ("8K", "16K", "32K", "64K", "128K", "256K", "512K", "640K", "768K", "896K", "1024K")
+ACCENT, INK, SOFT, EDGE = "#086454", "#172b34", "#526773", "#d9e2e4"
+
+
+def kv_formats(model, dual=False):
+    """Formats documented for the installed model families, by pack name."""
+    name = Path(model).name.lower()
+    if "inkling" in name:
+        return ("int8", "fp16", "fp8", "nvfp4")
+    if name.startswith(("deepseek", "hy4", "ernie")):
+        return ("fp8", "fp16")
+    if name.startswith(("qwen3.8-27b", "qwen3.6-35b")):
+        return ("int8", "fp16") if dual else ("int8", "fp16", "nvfp4", "k8v5")
+    if name.startswith(("qwen4", "qwen3.8-f")):
+        return ("int8", "fp16", "nvfp4", "q4_0", "k8v4", "k8v5")
+    return lab.KV_FORMATS
+
+
+def ple_available(model):
+    # Keep custom/renamed packs selectable. These installed families have no PLE table.
+    return bool(model) and not Path(model).name.lower().startswith(("qwen3.", "inkling", "ernie"))
+
+
+def sibling_engines(path):
+    try:
+        return sorted((str(d) for d in Path(path).parent.glob("basalt-v*")
+                       if (d / "bin/basalt.exe").is_file()), reverse=True)
+    except OSError:
+        return []
+
+
+def context_size(text):
+    match = re.fullmatch(r"(\d+)\s*[KК]?", text.strip().upper())
+    if not match or not 1 <= int(match[1]) <= 2_097_151:
+        raise ValueError("Введите размер в тысячах токенов, например 16K или 256.")
+    return int(match[1])
+
+
+def command(options, output):
+    models = Path(options["models"])
+    model = models / options["file"]
+    engine = Path(options["engine"])
+    if not (engine / "bin/basalt.exe").is_file():
+        raise ValueError(r"Выберите папку Basalt, в которой есть bin\basalt.exe.")
+    if not options["models"] or model.suffix.lower() != ".basalt" or not model.is_file():
+        raise ValueError("Выберите файл .basalt из списка моделей.")
+    gpu = options["gpu"]
+    manual = options.get("manual", False)
+    if not manual and gpu not in ([0], [1], [0, 1]):
+        raise ValueError("Выберите хотя бы одну видеокарту.")
+    suite = SUITES[options["suite"]] if options["benchmark"] else None
+    stage = "serve" if not suite else "probe" if suite == "probe" else "test"
+    cmd = [str(Path(sys.executable).with_name("python.exe")), "-B", "-X", "utf8", "-u",
+           str(lab.ROOT / "lab.py"), stage, "--models", str(models), "--model", options["file"],
+           "--engine", str(engine), "--out", str(output),
+           "--ram", str(round(lab.memory()["total_mib"] / 1024))]
+    if manual:
+        flags = options["flags"]
+        parsed = manual_args.parse(flags)
+        if parsed.protected and suite:
+            raise ValueError("Для тестов нужен локальный сервер без ключа API.")
+        cmd.append("--manual-args=" + flags)
+    else:
+        mode = "gpu" + str(gpu[0]) if len(gpu) == 1 else options["mode"].lower()
+        cmd += ["--mode", mode, "--kv", options.get("kv", "int8"), "--contexts", str(context_size(options["context"])),
+                "--vision", "on" if options["vision"] else "off"]
+        if ple_available(model):
+            cmd += ["--ple-io", options.get("ple_io", "direct")]
+    if suite in ("NIAH", "MH", "IF"):
+        cmd += ["--cases", *(f"{suite}-{i:02}" for i in range(1, 5))]
+    return cmd
+
+
+def preferences():
+    try:
+        data = json.loads(PREFS.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+class Launcher:
+    def __init__(self, root):
+        self.root = root
+        self.proc = None
+        self.folder = OUTPUT
+        self.pending = queue.Queue()
+        self.stopping = self.closing = False
+        self.result = None
+        self.scan_timer = None
+        self.model_paths = {}
+        self.inputs = []
+        prefs = preferences()
+        self.models = tk.StringVar(value=prefs.get("models", str(lab.DEFAULT_MODELS)))
+        self.engine = tk.StringVar(value=prefs.get("engine", str(lab.DEFAULT_ENGINE)))
+        self.model = tk.StringVar()
+        self.preferred = prefs.get("file", lab.DEFAULT_MODEL + ".basalt")
+        self.dual = prefs.get("mode", "Split")
+        self.mode = tk.StringVar(value=self.dual)
+        self.kv = tk.StringVar(value=prefs.get("kv", "int8"))
+        ple = prefs.get("ple_io")
+        self.ple_io = tk.StringVar(value=ple if ple in manual_args.PLE_MODES else "direct")
+        self.context = tk.StringVar(value=prefs.get("context", "8K"))
+        self.vision = tk.BooleanVar(value=prefs.get("vision", False))
+        self.benchmark = tk.BooleanVar(value=prefs.get("benchmark", False))
+        self.suite = tk.StringVar(value=prefs.get("suite", next(iter(SUITES))))
+        if self.suite.get() not in SUITES:
+            self.suite.set(next(iter(SUITES)))
+        self.manual = tk.BooleanVar(value=prefs.get("manual", False))
+        self.server_url = ""
+        self.gpu = []
+        self.status = tk.StringVar(value="Готов к запуску")
+        self.summary = tk.StringVar()
+        self.setup_window()
+        self.build(prefs)
+        self.switch_editor()
+        self.models.trace_add("write", self.schedule_scan)
+        self.context.trace_add("write", self.sync)
+        self.ple_io.trace_add("write", self.sync)
+        self.engine.trace_add("write", self.sync)
+        self.scan()
+        self.sync()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(100, self.poll)
+
+    def setup_window(self):
+        r = self.root
+        r.title(f"Test AI Lab {VERSION}")
+        if ICON.is_file():
+            r.iconbitmap(default=str(ICON))
+            r.iconbitmap(str(ICON))
+        r.configure(bg="white")
+        scale = r.winfo_fpixels("1i") / 96
+        r.minsize(round(720 * scale), round(600 * scale))
+        r.geometry(f"{round(772 * scale)}x{round(646 * scale)}")
+        font = ("Segoe UI", 10)
+        r.option_add("*TCombobox*Listbox.font", font)
+        style = ttk.Style(r)
+        style.theme_use("clam")
+        style.configure(".", font=font, foreground=INK, background="white", bordercolor=EDGE)
+        style.configure("TLabel", background="white")
+        style.configure("Hint.TLabel", foreground=SOFT, font=("Segoe UI", 9))
+        style.configure("Bold.TLabel", font=("Segoe UI Semibold", 10))
+        style.configure("TCheckbutton", padding=(0, 4), indicatorbackground="white", indicatormargin=6)
+        style.map("TCheckbutton", background=[("active", "white")],
+                  indicatorbackground=[("selected", ACCENT)], indicatorforeground=[("selected", "white")])
+        for kind in ("TCombobox", "TEntry"):
+            style.configure(kind, padding=6, lightcolor="white", darkcolor="white", arrowsize=14,
+                            fieldbackground="white", arrowcolor=SOFT)
+            style.map(kind, fieldbackground=[("disabled", "#f3f6f7"), ("readonly", "white")],
+                      foreground=[("disabled", "#7d8a94")], bordercolor=[("focus", ACCENT)])
+        style.configure("TButton", font=("Segoe UI Semibold", 10), padding=(12, 6), borderwidth=1,
+                        background="#f5f8f9", darkcolor=EDGE, lightcolor=EDGE, relief="flat")
+        style.map("TButton", background=[("active", "#e7eff0")])
+        for name, normal, hover in (("Run", ACCENT, "#064b41"), ("Stop", "#ac393e", "#8a242b")):
+            style.configure(name + ".TButton", foreground="white", background=normal,
+                            bordercolor=normal, darkcolor=normal, lightcolor=normal, padding=(17, 8))
+            style.map(name + ".TButton", background=[("disabled", "#819897"), ("active", hover)])
+        style.configure("Run.Horizontal.TProgressbar", background=ACCENT, troughcolor="#e5eeec",
+                        borderwidth=0, darkcolor=ACCENT, lightcolor=ACCENT)
+
+    def field(self, widget, state="normal"):
+        self.inputs.append((widget, state))
+        widget.configure(state=state)
+        return widget
+
+    def build(self, prefs):
+        r = self.root
+        body = ttk.Frame(r, padding=(24, 16, 24, 18))
+        body.pack(fill="both", expand=True)
+        head = ttk.Frame(body)
+        head.pack(fill="x", pady=(0, 12))
+        logo = tk.Canvas(head, width=36, height=36, highlightthickness=0, bg="white")
+        logo.pack(side="left")
+        for y, color in [(20, "#064b41"), (13, "#108274"), (6, "#29ad91")]:
+            logo.create_polygon(2, y+5, 18, y-2, 34, y+5, 18, y+12, fill=color, outline="white")
+        ttk.Label(head, text="Test AI Lab", font=("Segoe UI Semibold", 18)).pack(side="left", padx=8)
+        ttk.Label(head, text=VERSION, style="Hint.TLabel").pack(side="left")
+        self.get_model = self.field(ttk.Button(head, text="Скачать модель…", command=self.download))
+        self.get_model.pack(side="left", padx=(18, 8))
+        self.state_label = ttk.Label(head, textvariable=self.status, foreground=ACCENT, style="Bold.TLabel")
+        self.state_label.pack(side="right")
+        rail = ttk.Frame(body, height=4)
+        rail.pack(fill="x", pady=(0, 12))
+        self.progress = ttk.Progressbar(rail, style="Run.Horizontal.TProgressbar")
+        self.progress.place(relwidth=1, relheight=1)
+
+        paths = ttk.Frame(body)
+        paths.pack(fill="x")
+        paths.columnconfigure(1, weight=1)
+        for i, (name, var) in enumerate((("Папка моделей", self.models), ("Движок Basalt", self.engine))):
+            ttk.Label(paths, text=name).grid(row=i, column=0, sticky="w", padx=(0, 16))
+            if var is self.engine:
+                self.engine_box = ttk.Combobox(paths, textvariable=var,
+                    postcommand=lambda: self.engine_box.configure(values=sibling_engines(self.engine.get())))
+                entry = self.engine_box
+            else:
+                entry = ttk.Entry(paths, textvariable=var)
+            self.field(entry).grid(row=i, column=1, sticky="ew", pady=4)
+            self.field(ttk.Button(paths, text="Обзор…", command=lambda v=var: self.browse(v))).grid(
+                row=i, column=2, padx=(8, 0), sticky="ew")
+        ttk.Label(paths, text="Модель").grid(row=2, column=0, sticky="w")
+        self.files = self.field(ttk.Combobox(paths, textvariable=self.model), "readonly")
+        self.files.bind("<<ComboboxSelected>>", self.sync)
+        self.files.grid(row=2, column=1, sticky="ew", pady=4)
+        self.field(ttk.Button(paths, text="Обновить", command=self.scan)).grid(
+            row=2, column=2, padx=(8, 0), sticky="ew")
+
+        tk.Frame(body, height=1, bg=EDGE).pack(fill="x", pady=14)
+        cards = ttk.Frame(body)
+        cards.pack(fill="x")
+        self.manual_check = self.field(ttk.Checkbutton(cards, text="Указать параметры вручную",
+                                                      variable=self.manual, command=self.switch_editor))
+        self.manual_check.pack(side="left")
+        self.preset = self.field(ttk.Button(cards, text="Из формы", command=self.fill_flags))
+        self.help_button = self.field(ttk.Button(cards, text="Справка", command=self.show_help))
+        total = round(lab.memory()["total_mib"] / 1024)
+        ttk.Label(cards, text=f"ОЗУ   {total} ГБ", style="Hint.TLabel").pack(side="right")
+        choices = self.choices = ttk.Frame(body)
+        choices.pack(fill="x", pady=(3, 10))
+        try:
+            available = lab.gpu_list()[:2]
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            available = []
+            ttk.Label(choices, text=f"Ошибка nvidia-smi · {exc}", foreground="#ac393e").pack(side="left")
+        for i, card in enumerate(available):
+            enabled = tk.BooleanVar(value=i in prefs.get("gpu", [0]))
+            self.gpu.append(enabled)
+            label = f"{i}   {card['name'].removeprefix('NVIDIA ')}   ·   {float(card['memory.total'])/1024:.0f} ГБ"
+            self.field(ttk.Checkbutton(choices, text=label, variable=enabled, command=self.sync)).pack(
+                side="left", expand=True, fill="x")
+        settings = self.settings = ttk.Frame(body)
+        settings.pack(fill="x")
+        self.mode_box = self.field(ttk.Combobox(settings, textvariable=self.mode, values=("Split", "Peer"),
+                                               width=12), "readonly")
+        self.mode_box.bind("<<ComboboxSelected>>", self.sync)
+        self.size_box = self.field(ttk.Combobox(settings, textvariable=self.context, values=SIZES, width=7))
+        self.kv_box = self.field(ttk.Combobox(settings, textvariable=self.kv, values=lab.KV_FORMATS,
+                                               width=7), "readonly")
+        self.ple_box = self.field(ttk.Combobox(settings, textvariable=self.ple_io, values=manual_args.PLE_MODES,
+                                                width=6), "readonly")
+        for column, (name, box) in enumerate((("Режим GPU", self.mode_box), ("Контекст", self.size_box),
+                                                ("KV-кэш", self.kv_box), ("PLE-IO", self.ple_box))):
+            ttk.Label(settings, text=name).grid(row=0, column=2*column, padx=(0, 5))
+            box.grid(row=0, column=2*column+1, padx=(0, 10), sticky="ew")
+            settings.columnconfigure(2*column+1, weight=1)
+        self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision)).grid(row=0, column=8)
+        self.editor = ttk.Frame(body)
+        self.flags = self.field(tk.Text(self.editor, height=4, wrap="word", undo=True,
+                                        font=("Consolas", 10), bg="#f5f9fa", fg=INK, relief="flat",
+                                        highlightthickness=1, highlightbackground=EDGE,
+                                        highlightcolor=ACCENT, padx=8, pady=5))
+        self.flags.insert("1.0", prefs.get("flags", ""))
+        bar = ttk.Scrollbar(self.editor, command=self.flags.yview)
+        bar.pack(side="right", fill="y")
+        self.flags.configure(yscrollcommand=bar.set)
+        self.flags.pack(side="left", fill="both", expand=True)
+        self.flags.bind("<<Modified>>", self.on_edit)
+        self.flags.edit_modified(False)
+        tests = self.tests = ttk.Frame(body)
+        tests.pack(fill="x", pady=(12, 5))
+        self.field(ttk.Checkbutton(tests, text="Запускать бенчмарк", variable=self.benchmark,
+                                   command=self.sync)).pack(side="left", padx=(0, 18))
+        self.suites = self.field(ttk.Combobox(tests, textvariable=self.suite, values=list(SUITES)), "readonly")
+        self.suites.pack(side="left", fill="x", expand=True)
+        self.suites.bind("<<ComboboxSelected>>", self.sync)
+        self.bench_help = self.field(ttk.Button(tests, text="Как установить…", command=self.show_benchmark_help))
+        self.bench_link = self.field(ttk.Button(tests, text="GitHub ↗", command=lambda: webbrowser.open(lab.BENCH_URL)))
+        ttk.Label(body, textvariable=self.summary, style="Hint.TLabel").pack(anchor="w", pady=(0, 10))
+
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x", pady=(0, 0))
+        self.output = ttk.Button(footer, text="Результаты", command=self.open_folder)
+        self.output.pack(side="left")
+        self.browser = ttk.Button(footer, text="Открыть Basalt", state="disabled",
+                                  command=lambda: webbrowser.open(self.server_url))
+        self.browser.pack(side="left", padx=8)
+        self.action = ttk.Button(footer, style="Run.TButton", command=self.toggle)
+        self.action.pack(side="right")
+        panel = tk.Frame(body, bg="#14262e", padx=12, pady=9)
+        panel.pack(fill="both", expand=True, pady=(0, 14))
+        self.log = tk.Text(panel, height=4, wrap="word", font=("Consolas", 10), bg="#14262e",
+                           fg="#d0e6e2", relief="flat", highlightthickness=0, state="disabled")
+        scroll = ttk.Scrollbar(panel, command=self.log.yview)
+        scroll.pack(side="right", fill="y")
+        self.log.configure(yscrollcommand=scroll.set)
+        self.log.pack(fill="both", expand=True)
+
+
+    def write(self, text, clear=False):
+        self.log.configure(state="normal")
+        if clear:
+            self.log.delete("1.0", "end")
+        self.log.insert("end", text.rstrip() + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def browse(self, var):
+        path = filedialog.askdirectory(parent=self.root, initialdir=var.get(), mustexist=True)
+        if path:
+            var.set(str(Path(path)))
+
+    def download(self):
+        self.dialog = DownloadDialog(self.root, self.models.get(), self.use_download)
+        self.root.wait_window(self.dialog.window)
+        self.dialog = None
+
+    def use_download(self, folder, path, existing):
+        self.models.set(str(folder))
+        self.scan()
+        relative = str(path.relative_to(folder))
+        for label, name in self.model_paths.items():
+            if name == relative:
+                self.model.set(label)
+                self.sync()
+                self.status.set("Модель найдена" if existing else "Модель скачана")
+                self.write(f"{self.status.get()} · SHA-256 совпадает · {path}")
+                return
+        self.write(f"Обновите список моделей. Файл проверен · {path}")
+
+    def schedule_scan(self, *_):
+        if self.scan_timer:
+            self.root.after_cancel(self.scan_timer)
+        self.scan_timer = self.root.after(500, self.scan)
+        self.action.configure(state="disabled")
+
+    def scan(self):
+        if self.scan_timer:
+            self.root.after_cancel(self.scan_timer)
+            self.scan_timer = None
+        base = Path(self.models.get())
+        previous = self.model_paths.get(self.model.get(), self.preferred)
+        self.model_paths = {}
+        try:
+            files = lab.find_models(base) if self.models.get() and base.is_dir() else []
+            for f in files:
+                label = f"{f.name}    ·    {f.stat().st_size/1024**3:.1f} ГиБ"
+                if label in self.model_paths:
+                    label = str(f.relative_to(base))
+                self.model_paths[label] = str(f.relative_to(base))
+        except OSError as exc:
+            self.write(str(exc))
+        self.files.configure(values=list(self.model_paths))
+        selected = next((name for name, path in self.model_paths.items() if path == previous), None)
+        if not selected:
+            selected = next((name for name, path in self.model_paths.items()
+                             if Path(path).name == Path(previous).name), None)
+        self.model.set(selected or next(iter(self.model_paths), "Файлы .basalt не найдены"))
+        self.write(f"Моделей в папке и подпапках · {len(self.model_paths)}")
+        self.sync()
+
+    def on_edit(self, *_):
+        if self.flags.edit_modified():
+            self.flags.edit_modified(False)
+            self.sync()
+
+    def fill_flags(self):
+        gpu = [str(i) for i, var in enumerate(self.gpu) if var.get()] or ["0"]
+        mode = " --gpu-mode " + self.mode.get().lower() if len(gpu) == 2 else ""
+        ple = f" --ple-io {self.ple_io.get()}" if ple_available(self.model_paths.get(self.model.get())) else ""
+        vision = gpu[-1] if self.vision.get() else "off"
+        try:
+            window = context_size(self.context.get()) * 1024
+        except ValueError:
+            window = 8192
+        text = (f"--gpu {','.join(gpu)}{mode} --max-context {window} --kv {self.kv.get()}{ple} --vision {vision}\n"
+                "--max-running 1 --reasoning-effort none --fit-max-tokens\n"
+                "--resident-experts --ram-reserve-mib 1024")
+        self.flags.delete("1.0", "end")
+        self.flags.insert("1.0", text)
+        self.flags.focus_set()
+
+    def switch_editor(self):
+        if self.manual.get():
+            self.choices.pack_forget()
+            self.settings.pack_forget()
+            self.editor.pack(fill="x", before=self.tests, pady=(4, 0))
+            self.preset.pack(side="left", padx=(12, 6))
+            self.help_button.pack(side="left")
+            if not self.flags.get("1.0", "end").strip():
+                self.fill_flags()
+        else:
+            self.editor.pack_forget()
+            self.preset.pack_forget()
+            self.help_button.pack_forget()
+            self.choices.pack(fill="x", before=self.tests, pady=(3, 10))
+            self.settings.pack(fill="x", before=self.tests)
+        self.sync()
+
+    def show_help(self):
+        from tkinter.scrolledtext import ScrolledText
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Параметры Basalt")
+        box = ScrolledText(dialog, width=92, height=32, wrap="word", font=("Consolas", 10), padx=12, pady=12)
+        box.pack(expand=True, fill="both")
+        box.insert("end", "Введите параметры после basalt serve. Модель и конфигурацию подставляет окно.\n"
+                   "Кнопка «Из формы» заменяет текст текущими настройками обычного режима.\n"
+                   "--max-context 32768 задаёт окно в токенах. --max-tokens 512 ограничивает ответ в тестах.\n"
+                   "--ple-io direct читает таблицу PLE с SSD, --ple-io ram загружает её целиком в ОЗУ.\n"
+                   "Для обычного сервера лимит ответа задаётся клиентом.\n\n"
+                   "Пример для двух карт\n--gpu 0,1 --gpu-mode peer --kv int8 --max-context 32768 --vision 1\n\n")
+        directory = Path(self.engine.get()) / "docs/configuration"
+        for name in ("index.md", "sampling.md", "diagnostics.md"):
+            path = directory / name
+            if path.is_file():
+                box.insert("end", path.read_text(encoding="utf-8", errors="replace") + "\n")
+        box.configure(state="disabled")
+
+    def show_benchmark_help(self):
+        messagebox.showinfo("LLM Context Benchmark RU", lab.benchmark_help() +
+                            "\n\nПосле установки нажмите «Обновить» в строке модели.", parent=self.root)
+        self.sync()
+
+    def sync(self, *_):
+        if self.proc:
+            return
+        count = sum(x.get() for x in self.gpu)
+        if self.mode.get() in ("Split", "Peer"):
+            self.dual = self.mode.get()
+        self.mode.set(self.dual if count == 2 else "Одна карта" if count else "—")
+        self.mode_box.configure(state="readonly" if count == 2 else "disabled")
+        model_path = self.model_paths.get(self.model.get(), "")
+        has_ple = ple_available(model_path)
+        self.ple_box.configure(state="readonly" if has_ple else "disabled")
+        formats = kv_formats(model_path, count == 2)
+        self.kv_box.configure(values=formats)
+        if self.kv.get() not in formats:
+            self.kv.set(formats[0])
+        peer = count == 2 and self.mode.get() == "Peer"
+        testing = self.benchmark.get()
+        self.suites.configure(state="readonly" if testing else "disabled")
+        good = bool(self.model_paths and count and not self.scan_timer)
+        try:
+            tokens = f"{context_size(self.context.get()) * 1024:,}".replace(",", " ")
+            hint = "После теста сервер остановится" if testing else "Локальный сервер  ·  http://127.0.0.1:8080"
+            if has_ple:
+                hint += "   ·   " + ("PLE целиком в ОЗУ" if self.ple_io.get() == "ram" else "PLE с SSD")
+            self.summary.set(f"{tokens} токенов     /     {hint}" if count else "Выберите видеокарту.")
+        except ValueError as exc:
+            self.summary.set(str(exc))
+            good = False
+        if self.manual.get():
+            peer = False
+            good = bool(self.model_paths and not self.scan_timer)
+            try:
+                opts = manual_args.parse(self.flags.get("1.0", "end-1c"))
+                peer = opts.gpu_mode == "peer" and (opts.gpu == "all" or opts.gpu.count(",") == 1)
+                details = f"GPU {opts.gpu}   ·   {opts.max_context} токенов"
+                if testing:
+                    limit = opts.max_tokens
+                    if limit is None:
+                        limit = 128 if SUITES[self.suite.get()] == "probe" else 4096
+                    details += f"   ·   max_tokens {limit}"
+                elif opts.max_tokens is not None:
+                    details += "   ·   --max-tokens только для тестов. Лимит сервера задаёт клиент."
+                else:
+                    details += f"   ·   порт {opts.port if opts.port is not None else 8080}"
+                self.summary.set(details)
+            except ValueError as exc:
+                self.summary.set(str(exc)[:92])
+                good = False
+        if peer and good and Path(self.engine.get()).name.lower() in ("basalt-v0.7.3", "basalt-0.7.3"):
+            self.summary.set(self.summary.get() + "   ·   Peer-exclusive")
+        needs_pack = testing and SUITES[self.suite.get()] != "probe"
+        missing = needs_pack and not lab.benchmark_ready()
+        if missing:
+            self.summary.set("Для этого теста установите LLM Context Benchmark RU.")
+            good = False
+        for button, visible in ((self.bench_help, missing), (self.bench_link, needs_pack and lab.BENCH_URL)):
+            if visible:
+                button.pack(side="left", padx=(8, 0))
+            else:
+                button.pack_forget()
+        self.action.configure(text="Запустить тест" if testing else "Запустить модель",
+                              style="Run.TButton", state="normal" if good else "disabled")
+        self.output.configure(state="normal" if self.folder.is_dir() else "disabled")
+
+    def options(self):
+        return dict(models=self.models.get(), engine=self.engine.get(), file=self.model_paths.get(self.model.get(), ""),
+                    gpu=[i for i, v in enumerate(self.gpu) if v.get()],
+                    mode=self.mode.get() if self.mode.get() in ("Split", "Peer") else self.dual,
+                    context=self.context.get(), kv=self.kv.get(), ple_io=self.ple_io.get(), vision=self.vision.get(),
+                    benchmark=self.benchmark.get(), suite=self.suite.get(),
+                    manual=self.manual.get(), flags=self.flags.get("1.0", "end-1c").strip())
+
+    def open_folder(self):
+        try:
+            os.startfile(self.folder)
+        except OSError as exc:
+            messagebox.showerror("Результаты", str(exc), parent=self.root)
+
+    def toggle(self):
+        if self.proc:
+            self.stop()
+            return
+        settings = self.options()
+        folder = OUTPUT / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        try:
+            cmd = command(settings, folder)
+            self.proc = subprocess.Popen(cmd, cwd=lab.ROOT, env=dict(os.environ, TEST_AI_LAB_GUI="1"),
+                                         creationflags=subprocess.CREATE_NO_WINDOW,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
+        except (ValueError, OSError) as exc:
+            self.write(f"Ошибка запуска · {exc}")
+            self.status.set("Проверьте параметры")
+            return
+        self.write("Запуск Basalt…", clear=True)
+        try:
+            if "--api-key" in settings["flags"]:
+                settings = dict(settings, flags="", manual=False)
+                self.write("Строка с ключом API не сохранена в настройках.")
+            lab.save(PREFS, settings)
+        except OSError as exc:
+            self.write(f"Не удалось сохранить настройки · {exc}")
+        self.folder = folder
+        self.result = None
+        self.stopping = False
+        self.status.set("Загрузка модели…")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
+        for widget, _ in self.inputs:
+            widget.configure(state="disabled")
+        self.action.configure(text="Остановить", style="Stop.TButton")
+        self.output.configure(state="disabled")
+        threading.Thread(target=self.read_log, args=(self.proc,), daemon=True).start()
+
+    def read_log(self, proc):
+        with proc.stdout:
+            for line in proc.stdout:
+                self.pending.put(line)
+        self.pending.put(proc.wait())
+
+    def poll(self):
+        while not self.pending.empty():
+            item = self.pending.get_nowait()
+            if isinstance(item, int):
+                self.finished(item)
+                if self.closing:
+                    self.root.destroy()
+                    return
+            elif item.startswith("@lab "):
+                self.event(json.loads(item[5:]))
+            else:
+                self.write(item)
+        self.root.after(100, self.poll)
+
+    def event(self, data):
+        if self.stopping:
+            return
+        if data["event"] == "starting":
+            self.folder = Path(data["folder"])
+            self.output.configure(state="normal")
+        elif data["event"] == "ready":
+            self.server_url = data["url"]
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=100)
+            self.browser.configure(state="normal")
+            self.status.set("Сервер работает")
+        elif data["event"] == "testing":
+            self.status.set("Выполняется тест…")
+        elif data["event"] == "result":
+            self.result = data
+
+    def finished(self, code):
+        self.proc = None
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0)
+        self.browser.configure(state="disabled")
+        if self.stopping:
+            text = "Остановлено"
+        elif code:
+            text = "Ошибка запуска или теста"
+        elif self.result and self.result["cases"]:
+            text = f"Верно  {self.result['passed']} из {self.result['cases']}"
+        elif self.result:
+            text = "Проверка пройдена"
+        else:
+            text = "Сервер завершил работу"
+        self.status.set(text)
+        self.write(text)
+        for widget, state in self.inputs:
+            widget.configure(state=state)
+        self.sync()
+
+    def stop(self):
+        self.stopping = True
+        self.action.configure(state="disabled")
+        self.browser.configure(state="disabled")
+        self.status.set("Остановка…")
+        # Only the launcher we own. Closing its Windows job also tears down the GPU workers.
+        if self.proc.poll() is None:
+            self.proc.terminate()
+
+    def close(self):
+        if getattr(self, "dialog", None):
+            self.dialog.close()
+            return
+        if self.proc:
+            if not self.stopping and not messagebox.askyesno(
+                    "Test AI Lab", "Остановить текущий запуск и закрыть окно?", parent=self.root):
+                return
+            self.closing = True
+            self.stop()
+        else:
+            self.root.destroy()
+
+
+def main():
+    # Give this launcher its own taskbar group before Tk creates any windows.
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    window = tk.Tk()
+    Launcher(window)
+    window.mainloop()
+
+
+if __name__ == "__main__":
+    main()

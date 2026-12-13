@@ -1,6 +1,5 @@
 """Небольшой Windows-интерфейс для одиночных запусков Test AI Lab."""
 import ctypes
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -17,13 +16,16 @@ import lab
 import compatibility
 import manual_args
 from download_dialog import DownloadDialog
+from engine_dialog import EngineDialog
+import engine_manager as em
 
-VERSION = "1.1"
+VERSION = "1.2"
 APP_ID = "TestAILab.Launcher"
 ICON = lab.ROOT / "test-ai-lab.ico"
 
 PREFS = lab.ROOT / "launcher.json"
 PROFILES = lab.ROOT / "model_profiles.json"
+ENGINE_SETTINGS = lab.ROOT / "engine_settings.json"
 OUTPUT = lab.ROOT / "manual"
 SUITES = {
     "Контекст · все 12 заданий": "all",
@@ -177,8 +179,9 @@ class Launcher:
             if not legacy.get("manual"):
                 legacy["flags"] = ""
             self.profiles.setdefault(model_key(prefs["models"], prefs["file"]), legacy)
-        self.models = tk.StringVar(value=prefs.get("models", str(lab.DEFAULT_MODELS)))
-        self.engine = tk.StringVar(value=prefs.get("engine", str(lab.DEFAULT_ENGINE)))
+        self.engine_settings = preferences(ENGINE_SETTINGS)
+        self.models = tk.StringVar(value=prefs.get("models", str(lab.ROOT / "models")))
+        self.engine = tk.StringVar(value=self.engine_settings.get("active", prefs.get("engine", "")))
         self.model = tk.StringVar()
         self.preferred = prefs.get("file", lab.DEFAULT_MODEL + ".basalt")
         self.dual = "Split"
@@ -261,6 +264,8 @@ class Launcher:
         ttk.Label(head, text=VERSION, style="Hint.TLabel").pack(side="left")
         self.get_model = self.field(ttk.Button(head, text="Скачать модель…", command=self.download))
         self.get_model.pack(side="left", padx=(18, 8))
+        self.manage = self.field(ttk.Button(head, text="Управление Basalt…", command=self.manage_engine))
+        self.manage.pack(side="left")
         self.state_label = ttk.Label(head, textvariable=self.status, foreground=ACCENT, style="Bold.TLabel")
         self.state_label.pack(side="right")
         rail = ttk.Frame(body, height=4)
@@ -275,7 +280,7 @@ class Launcher:
             ttk.Label(paths, text=name).grid(row=i, column=0, sticky="w", padx=(0, 16))
             if var is self.engine:
                 self.engine_box = ttk.Combobox(paths, textvariable=var,
-                    postcommand=lambda: self.engine_box.configure(values=sibling_engines(self.engine.get())))
+                    postcommand=lambda: self.engine_box.configure(values=self.engine_paths()))
                 entry = self.engine_box
             else:
                 entry = ttk.Entry(paths, textvariable=var)
@@ -393,6 +398,37 @@ class Launcher:
         path = filedialog.askdirectory(parent=self.root, initialdir=var.get(), mustexist=True)
         if path:
             var.set(str(Path(path)))
+
+    def engine_paths(self):
+        folders = [lab.ROOT / "engines", *map(Path, self.engine_settings.get("folders", []))]
+        candidates = set(sibling_engines(self.engine.get())) if self.engine.get() else set()
+        for folder in folders:
+            candidates.update(sibling_engines(folder / "basalt"))
+        for path in [self.engine.get(), self.engine_settings.get("active")]:
+            if path and (Path(path) / "bin/basalt.exe").is_file():
+                candidates.add(path)
+        return sorted(candidates, key=lambda p: (em.version_key(compatibility.folder_version(p)), p), reverse=True)
+
+    def remember_parent(self, path, active=None):
+        folders = list(dict.fromkeys([str(path), *self.engine_settings.get("folders", [])]))
+        settings = dict(self.engine_settings, parent=str(path), folders=folders)
+        if active:
+            settings["active"] = str(active)
+        lab.save(ENGINE_SETTINGS, settings)
+        self.engine_settings = settings
+
+    def activate_engine(self, path):
+        self.remember_parent(path.parent, path)
+        self.engine.set(str(path))
+        self.write(f"Выбран движок · {path}. Для закрепления нажмите «Сохранить профиль».")
+
+    def manage_engine(self, wizard=False):
+        if self.proc or getattr(self, "dialog", None):
+            return
+        self.dialog = EngineDialog(self, wizard)
+        self.root.wait_window(self.dialog.window)
+        self.dialog = None
+        self.sync()
 
     def download(self):
         self.dialog = DownloadDialog(self.root, self.models.get(), self.use_download)
@@ -648,7 +684,10 @@ class Launcher:
                 button.pack(side="left", padx=(8, 0))
             else:
                 button.pack_forget()
-        self.action.configure(text="Запустить тест" if testing else "Запустить модель",
+        action = "Запустить тест" if testing else "Запустить модель"
+        if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
+            action = "Выбрать движок…"
+        self.action.configure(text=action,
                               style="Run.TButton", state="normal" if good else "disabled")
         self.save_button.configure(state="normal" if self.current_key and not self.scan_timer else "disabled")
         self.output.configure(state="normal" if self.folder.is_dir() else "disabled")
@@ -671,10 +710,12 @@ class Launcher:
         if self.proc:
             self.stop()
             return
+        if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
+            self.manage_engine(True)
+            return
         settings = self.options()
-        folder = OUTPUT / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         try:
-            cmd = command(settings, folder)
+            cmd = command(settings, OUTPUT)
             self.proc = subprocess.Popen(cmd, cwd=lab.ROOT, env=dict(os.environ, TEST_AI_LAB_GUI="1"),
                                          creationflags=subprocess.CREATE_NO_WINDOW,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -685,7 +726,7 @@ class Launcher:
             return
         self.write("Запуск Basalt…", clear=True)
         self.save_profile()
-        self.folder = folder
+        self.folder = OUTPUT
         self.result = None
         self.stopping = False
         self.status.set("Загрузка модели…")
@@ -785,7 +826,9 @@ def main():
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
     window = tk.Tk()
-    Launcher(window)
+    app = Launcher(window)
+    if not PREFS.exists() and not ENGINE_SETTINGS.exists():
+        window.after(150, lambda: app.manage_engine(True))
     window.mainloop()
 
 

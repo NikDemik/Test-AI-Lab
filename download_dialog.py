@@ -22,7 +22,7 @@ class DownloadDialog:
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.close)
         w.bind("<Escape>", lambda _: self.close())
-        base = Path(directory) if directory and Path(directory).is_dir() else Path.home() / "Downloads"
+        base = Path(directory) if directory and Path(directory).is_absolute() else Path.home() / "Downloads"
         self.folder = tk.StringVar(value=str(base))
         self.info = tk.StringVar()
         self.amount = tk.StringVar()

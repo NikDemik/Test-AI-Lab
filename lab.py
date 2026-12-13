@@ -15,6 +15,7 @@ import tempfile
 import time
 import zlib
 import manual_args
+from engine_env import engine_env
 import compatibility
 from compatibility import KV_FORMATS
 
@@ -121,7 +122,7 @@ def engine_version(directory):
     """Prefer the binary's own version even if the directory was renamed."""
     try:
         version = subprocess.check_output(
-            [str(directory / "bin/basalt.exe"), "--version"], cwd=directory, text=True,
+            [str(directory / "bin/basalt.exe"), "--version"], cwd=directory, text=True, env=engine_env(directory),
             stderr=subprocess.STDOUT, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
         match = re.search(r"\b[vV]?(\d+\.\d+\.\d+)\b", version)
         if match:
@@ -252,13 +253,13 @@ def serve_until_exit(proc, url):
         raise RuntimeError("Сервер неожиданно завершился. Проверьте server.log.")
 
 
-def execute(args, stage, run_dir, spec, cards, ram):
+def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
     model, mode, vision, k = spec
     opts = args.manual
     devices = manual_args.devices(opts, cards) if opts else MODES[mode]
     temperature = opts.temperature if opts and opts.temperature is not None else 0.0
     max_tokens = opts.max_tokens if opts and opts.max_tokens is not None else (128 if stage == "probe" else 4096)
-    folder = run_dir / stage / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    folder = run_dir if single else run_dir / stage / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     folder.mkdir(parents=True)
     row = dict(stage=stage, model=model.stem, ram=ram, mode=mode, vision=vision, k=k,
                cards=" + ".join(cards[int(i)]["name"] for i in devices.split(",")),
@@ -363,13 +364,48 @@ def execute(args, stage, run_dir, spec, cards, ram):
     return row
 
 
-def run_id(args, spec, cards, ram):
+def run_prefix(spec):
+    model, mode, _, k = spec
+    tokens = int(k * 1024)
+    context = f"{tokens // 1024}K" if tokens % 1024 == 0 else f"{tokens}tok"
+    return re.sub(r"[^\w.+-]+", "-", f"{model.stem[:48]}_{context}_{mode}")
+
+
+def new_run_path(parent, spec):
+    now = datetime.now()
+    path = parent / f"{run_prefix(spec)}_{now:%Y%m%d-%H%M%S}"
+    if path.exists():
+        path = path.with_name(f"{path.name}.{now:%f}")
+    return path
+
+
+def run_id(args, spec, cards, ram, *, original=False, create=True):
     model, mode, vision, k = spec
     stat = model.stat()
-    key = [config_for(args, spec, 0, MODES[mode]), stat.st_size, stat.st_mtime_ns, str(args.engine),
-           cards, ram]
+    cfg = config_for(args, spec, 0, MODES[mode])
+    key = [cfg, stat.st_size, stat.st_mtime_ns, str(args.engine), cards, ram]
     suffix = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
-    return args.out / "runs" / f"{model.stem[:36]}-{ram}-{mode}-{vision}-{k}K-{suffix}"
+    runs = args.out / "runs"
+    # Continue series started with either of the older directory formats.
+    ending = "-original" if original else ""
+    legacy = runs / f"{model.stem[:36]}-{ram}-{mode}-{vision}-{k}K-{suffix}{ending}"
+    if legacy.is_dir():
+        return legacy
+    for path in runs.glob(f"*_ram-{ram}GB_{suffix}{ending}"):
+        if path.is_dir():
+            return path
+
+    # Keep the exact configuration key out of the visible folder name.
+    identity = suffix + ending
+    for marker in runs.glob(f"{run_prefix(spec)}_*/.run-id"):
+        if marker.read_text(encoding="utf-8") == identity:
+            return marker.parent
+    if not create:
+        return None
+    path = new_run_path(runs, spec)
+    path.mkdir(parents=True)
+    (path / ".run-id").write_text(identity, encoding="utf-8")
+    return path
 
 
 def compatible_specs(args, specs, cards):
@@ -453,10 +489,15 @@ def main():
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise ValueError("Уже идёт запуск Test AI Lab. Дождитесь его окончания.") from exc
-        if args.manual:
+        gui = os.environ.get("TEST_AI_LAB_GUI") == "1"
+        if args.manual or (gui and len(specs) == 1 and args.stage in ("serve", "probe", "test")):
             stage = "bench" if args.stage == "test" else args.stage
-            directory = args.out / "runs" / datetime.now().strftime("manual-%Y%m%d-%H%M%S-%f")
-            row = execute(args, stage, directory, specs[0], cards, ram)
+            if gui:
+                args.out = new_run_path(args.out, specs[0])
+                directory = args.out / "runs" / stage
+            else:
+                directory = new_run_path(args.out / "runs", specs[0])
+            row = execute(args, stage, directory, specs[0], cards, ram, single=True)
             if row and not args.cases:
                 from reports import update
                 update(args.out)
@@ -471,18 +512,17 @@ def run_stages(args, specs, cards, ram):
     for stage in stages:
         for i, spec in enumerate(specs, 1):
             model, mode, vision, k = spec
-            run_dir = run_id(args, spec, cards, ram)
             if stage == "bench" and args.stage != "test":
-                prerequisite = run_dir / "probe.json"
-                if not prerequisite.exists():
+                probe_dir = run_id(args, spec, cards, ram, create=False)
+                if not probe_dir or not (probe_dir / "probe.json").exists():
                     missing += 1
                     continue
+                prerequisite = probe_dir / "probe.json"
                 if json.loads(prerequisite.read_text(encoding="utf-8"))["status"] != "ok":
                     skipped += 1
                     continue
             # Both modes share a probe but must not reuse each other's benchmark.
-            if stage == "bench" and not args.adapt_prompts:
-                run_dir = run_dir.with_name(run_dir.name + "-original")
+            run_dir = run_id(args, spec, cards, ram, original=stage == "bench" and not args.adapt_prompts)
             if stage == "bench" and args.cases:
                 run_dir = run_dir / ("subset-" + hashlib.sha256(str(args.cases).encode()).hexdigest()[:10])
             result = run_dir / (stage + ".json")

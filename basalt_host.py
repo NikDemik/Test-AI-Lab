@@ -11,6 +11,7 @@ import sys
 import time
 from contextlib import contextmanager
 from urllib import request, error
+from engine_env import engine_env
 
 HOST = "127.0.0.1"
 HTTP = request.build_opener(request.ProxyHandler({}))
@@ -110,8 +111,7 @@ def server(engine: Path, folder: Path, extra=()):
                "sys.exit(subprocess.call(sys.argv[1:]) if sys.stdin.buffer.read(1) else 1)")
     cmd = [sys.executable, "-c", wrapper, str(engine / "bin/basalt.exe"),
            "serve", "--config", str(folder / "config.json"), *extra]
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
-    env["PATH"] = str(engine / ".venv/Scripts") + os.pathsep + env["PATH"]
+    env = engine_env(engine)
     # Basalt writes engine.log under Path.home(). Keep each attempt self-contained.
     env["USERPROFILE"] = str(folder)
     with (folder / "server.log").open("wb") as log:

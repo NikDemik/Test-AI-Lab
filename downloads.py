@@ -143,7 +143,7 @@ class SecureRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def receive(pack, part, offset, cancel, progress, open_url):
-    headers = {"User-Agent": "Test-AI-Lab/1.1", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": "Test-AI-Lab/1.2", "Accept-Encoding": "identity"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
     request = urllib.request.Request(pack.url, headers=headers)

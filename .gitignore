@@ -5,6 +5,10 @@
 /manual/
 /results/
 /checks/
+/engines/
+/models/
+/downloads/
+/engine_settings.json
 
 # Запуски и отчёты при нестандартном --out
 runs/

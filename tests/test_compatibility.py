@@ -1,0 +1,162 @@
+"""Offline pack metadata, launcher and command-line preflight."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import compatibility as c
+from downloads import CATALOG
+import lab
+import launcher
+import manual_args
+
+
+def write_pack(path, meta, projector=False):
+    payload = json.dumps(meta).encode()
+    header = bytearray(65536)
+    struct.pack_into("<8sIIQ", header, 0, b"BASALTMF", 2, 1 + projector, len(header) + len(payload))
+    if projector:
+        struct.pack_into("<64s", header, 192, b"vision/mmproj")
+    struct.pack_into("<64sQQ32s", header, 64, b"meta", len(header), len(payload),
+                     hashlib.sha256(payload).digest())
+    path.write_bytes(header + payload)
+
+
+class CompatibilityTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.base / "renamed.basalt"
+        self.cards = [{"index": str(i)} for i in range(2)]
+
+    def test_metadata_precedence_and_replacement(self):
+        path = self.base / "Qwen3.8-FN-NVFP4-DQ8.basalt"
+        write_pack(path, {"name": "ckpt", "gguf_kv": {"general.architecture": "qwen4exp",
+                          "qwen4exp.block_count": 40, "qwen4exp.embedding_length": 2048},
+                          "checkpoint": {"experts": {"format": "mxfp8"}}})
+        self.assertEqual(c.identify(path), c.Model(c.Q4, "MXFP8", True))
+        self.assertTrue(launcher.ple_available(path))
+        write_pack(path, {"arch": "inkling2"})
+        self.assertFalse(launcher.ple_available(path))
+        self.assertEqual(lab.vision_target(path, "1", True), "dynamic")
+        path.write_bytes(path.read_bytes()[:-1])
+        self.assertEqual(c.identify(path), c.Model(c.FN, "NVFP4-DQ8", False))
+
+    def test_flash_next_projection_metadata(self):
+        for projection, quant in (("Q8_0", "NVFP4-DQ8"), ("Q6_K", "NVFP4-DQ6_K")):
+            write_pack(self.path, {"gguf_kv": {"general.architecture": "qwen4exp",
+                        "qwen4exp.block_count": 48, "qwen4exp.embedding_length": 2560},
+                        "checkpoint": {"experts": {"format": "nvfp4"}, "dense": {"projections": projection}}})
+            self.assertEqual(c.identify(self.path), c.Model(c.FN, quant, True))
+
+    def test_unknown_model_and_engine(self):
+        self.path.write_bytes(b"bad")
+        result = c.check(c.identify(self.path), "0.7.3", 1, "gpu0")
+        self.assertTrue(result.warning)
+        self.assertFalse(result.error)
+        self.assertEqual(result.formats, c.KV_FORMATS)
+        self.assertTrue(c.check(c.Model(c.Q4, "MXFP8", True), "0.9.0", 2, "split").warning)
+        docs = self.base / "docs/changelog"
+        docs.mkdir(parents=True)
+        (docs / "index.md").write_text("# Changelog\n| [0.7.2](0.7.2.md) |", encoding="utf-8")
+        self.assertEqual(c.folder_version(self.base), "0.7.2")
+
+    def test_version_and_modes(self):
+        mx = c.Model(c.Q4, "MXFP8", True)
+        self.assertTrue(c.check(mx, "0.7.1", 1, "gpu1").error)
+        self.assertFalse(c.check(mx, "0.7.2", 1, "gpu1").error)
+        self.assertTrue(c.check(mx, "0.7.2", 2, "peer").error)
+        self.assertTrue(c.check(mx, "0.7.3", 2, "split").error)
+        self.assertFalse(c.check(mx, "0.7.3", 2, "peer", "fp16").error)
+        self.assertFalse(c.check(c.Model(c.Q4, "NVFP4", True), "0.7.3", 2, "split").error)
+        ink = c.Model(c.INK, "NVFP4", True)
+        self.assertEqual(c.check(ink, "0.6.0", 1, "gpu1").formats, ("fp16", "fp8"))
+        self.assertFalse(c.check(ink, "0.7.3", 2, "split", "nvfp4").error)
+        self.assertTrue(c.check(ink, "0.7.3", 2, "peer", "q4_0").error)
+        self.assertTrue(c.check(c.Model(c.Q36, "", True), "0.7.3", 2, "peer").error)
+        dense = c.Model(c.DENSE, "QUASAR-NVFP4", True)
+        self.assertTrue(c.check(dense, "0.7.3", 3, "peer", "int8", 32768).error)
+        self.assertFalse(c.check(dense, "0.7.3", 3, "split", "int8", 32768).error)
+
+    def test_catalog_configuration(self):
+        for label, packs in CATALOG.items():
+            for pack in packs:
+                path = self.base / pack.name
+                path.touch()
+                model = c.identify(path)
+                self.assertTrue(model.family, label)
+                self.assertEqual(model.quant, pack.quant)
+                if label == "Gemma 4":
+                    self.assertEqual(model.family, c.GEMMA)
+                    self.assertEqual(model.text_only, "12B" in pack.name)
+                    self.assertFalse(launcher.ple_available(path))
+                    for mode in ("gpu0", "gpu1", "split", "peer"):
+                        with self.subTest(pack=pack.name, mode=mode):
+                            gpu = lab.MODES[mode]
+                            result = c.check(model, "0.7.3", len(gpu.split(",")), mode, "fp8", 32768)
+                            self.assertEqual(result.formats, ("fp16", "fp8"))
+                            self.assertEqual(bool(result.error), mode in ("peer", "split"))
+                            if result.error:
+                                continue
+                            cfg = lab.configuration(path, mode, "off" if model.text_only else "on", 32, 8080)
+                            entry = cfg["models"][0]
+                            self.assertEqual((entry["kv"], entry["gpu"]), ("fp16", gpu))
+                            self.assertEqual(entry["vision"], "off" if model.text_only else "dynamic")
+                            self.assertNotIn("ple-io", cfg["engine"])
+                    continue
+                for mode in ("gpu1", "split", "peer"):
+                    with self.subTest(pack=pack.name, mode=mode):
+                        gpu = lab.MODES[mode]
+                        result = c.check(model, "0.7.3", len(gpu.split(",")), mode, "int8", 32768)
+                        self.assertEqual(bool(result.error), pack.quant == "MXFP8" and mode == "split")
+                        cfg = lab.configuration(path, mode, "on", 32, 8080, version="0.7.3")
+                        entry = cfg["models"][0]
+                        self.assertEqual(entry["kv"], "int8")
+                        self.assertEqual(entry["gpu"], gpu)
+                        self.assertEqual(entry["vision"], "dynamic" if model.family == c.INK else "1")
+                        self.assertEqual(launcher.ple_available(path), model.family == c.Q4)
+                        self.assertNotIn("resident-budget-gib", cfg["engine"])
+                if model.family == c.FN:
+                    self.assertTrue(c.check(model, "0.6.2", 1, "gpu0", "nvfp4").error)
+                    self.assertFalse(c.check(model, "0.7.3", 2, "split", "nvfp4").error)
+
+    def test_gemma_projector_and_cli(self):
+        args = SimpleNamespace(manual=None, version="0.7.3", kv=None)
+        specs = [(self.path, "gpu1", vision, 32) for vision in ("off", "on")]
+        write_pack(self.path, {"arch": "gemma4_unified"})
+        with patch("builtins.print"):
+            self.assertEqual(lab.compatible_specs(args, specs, self.cards), specs[:1])
+        write_pack(self.path, {"arch": "gemma4"}, projector=True)
+        self.assertEqual(lab.compatible_specs(args, specs, self.cards), specs)
+        for flags, problem in (("--kv int8", "int8"), ("--max-context 262145", "256K"),
+                               ("--vision 1", "dynamic"), ("--ple-io ram", "PLE")):
+            args.manual = manual_args.parse("--gpu 1 " + flags)
+            with self.assertRaisesRegex(ValueError, problem):
+                lab.compatible_specs(args, specs[:1], self.cards)
+        args.manual = manual_args.parse("--gpu 1 --vision dynamic --kv fp8 --max-context 262144")
+        spec = (self.path, "gpu1", "on", 256)
+        self.assertEqual(lab.compatible_specs(args, [spec], self.cards), [spec])
+        entry = lab.config_for(args, spec, 8080, "1")["models"][0]
+        self.assertEqual((entry["kv"], entry["gpu"], entry["vision"]), ("fp8", "1", "dynamic"))
+
+    def test_series_and_manual_flags(self):
+        write_pack(self.path, {"name": "Qwen3.8-27B QUASAR NVFP4"})
+        args = SimpleNamespace(manual=None, version="0.7.3", kv="nvfp4")
+        specs = [(self.path, mode, "off", 32) for mode in ("gpu0", "split", "peer")]
+        with patch("builtins.print"):
+            self.assertEqual(lab.compatible_specs(args, specs, self.cards), specs[:1])
+        for flags, error in (("--gpu all --gpu-mode split --kv nvfp4", "nvfp4"),
+                             ("--gpu 1,0 --gpu-mode peer --kv fp16", "8K"),
+                             ("--gpu 0 --kv k8v5 --kv-resident=2048", "kv-resident")):
+            args.manual = manual_args.parse(flags)
+            with self.assertRaisesRegex(ValueError, error):
+                lab.compatible_specs(args, [(self.path, args.manual.gpu_mode or "gpu0", "on", 8)], self.cards)
+        args.manual = manual_args.parse("--gpu 1,0 --gpu-mode peer --max-context 32768 --kv fp16 --resident-budget-gib 10")
+        self.assertEqual(lab.compatible_specs(args, specs[2:], self.cards), specs[2:])
+        cfg = lab.config_for(args, specs[2], 8080, "1,0")
+        self.assertEqual(cfg["models"][0]["gpu"], "1,0")
+        self.assertEqual(cfg["models"][0]["kv"], "fp16")
+        self.assertEqual(args.manual.extra, ["--resident-budget-gib", "10"])

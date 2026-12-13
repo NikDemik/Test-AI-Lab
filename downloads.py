@@ -10,31 +10,94 @@ import urllib.request
 import time
 from dataclasses import dataclass
 
-REPO = "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
-REVISION = "fde27ca96fb02865c677d689a453ae23e826ddfb"
+AUTHOR = "https://huggingface.co/jesdga"
 GIB = 1024**3
 
 
 @dataclass(frozen=True)
 class Pack:
+    quant: str
     name: str
     size: int
     sha256: str
+    repo: str
+    revision: str
+
+    @property
+    def variant(self):
+        if self.repo == "Gemma-4-Basalt":
+            size = self.name.removeprefix("Gemma-4-").split("-it-")[0].replace("-", " ")
+            return f"{size} · {self.quant}"
+        return self.quant
+
+    @property
+    def source(self):
+        return f"{AUTHOR}/{self.repo}"
+
+    def page(self, filename):
+        return f"{self.source}/blob/{self.revision}/{filename}"
 
     @property
     def url(self):
-        return f"{REPO}/resolve/{REVISION}/{self.name}"
+        return f"{self.source}/resolve/{self.revision}/{self.name}"
 
     def partial(self, folder):
         return folder / f"{self.name}.{self.sha256[:12]}.part"
 
 
-CATALOG = (
-    Pack("Qwen4-35B-A3B-NVFP4.basalt", 34384266513,
+def packs(repo, revision, files):
+    return tuple(Pack(*file, repo, revision) for file in files)
+
+
+# Public .basalt files only, sorted by size within each pinned revision.
+CATALOG = {
+    "Qwen4 35B A3B": packs("Qwen4-35B-A3B-Basalt", "fde27ca96fb02865c677d689a453ae23e826ddfb", (
+        ("NVFP4", "Qwen4-35B-A3B-NVFP4.basalt", 34384266513,
          "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"),
-    Pack("Qwen4-35B-A3B-MXFP8.basalt", 61871688510,
+        ("MXFP8", "Qwen4-35B-A3B-MXFP8.basalt", 61871688510,
          "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6"),
-)
+    )),
+    "Qwen3.8 27B": packs("Qwen3.8-27B-Basalt", "d89106229ea784e484389b2ee17b1b174d32a271", (
+        ("QUASAR-NVFP4", "Qwen3.8-27B-QUASAR-NVFP4.basalt", 21149505930,
+         "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba"),
+    )),
+    "Qwen3.8 Flash Next": packs("Qwen3.8-Flash-Next-Basalt", "04e6599c57eb043058f1514ce4491f0b730601f3", (
+        ("UD-IQ1_S", "Qwen3.8-FN-UD-IQ1_S.basalt", 70405386113,
+         "7ff1ff8aad98cb3f5a8373081ccecf06d5dea7e920e0d461b009d65fce1cdc46"),
+        ("UD-IQ1_M", "Qwen3.8-FN-UD-IQ1_M.basalt", 72032776054,
+         "0294ab379c96aa64c89b2c304e4c2069d3804976a30344d17549fdf1520debf9"),
+        ("UD-IQ2_XS", "Qwen3.8-FN-UD-IQ2_XS.basalt", 79859347594,
+         "ae1b92ab1380088be37f2c0b9a436b4249fe93dce4a7978529d59da549bd8a8e"),
+        ("UD-IQ3_XXS", "Qwen3.8-FN-UD-IQ3_XXS.basalt", 87602085467,
+         "b59b35000409e7a0f1ecaaae2d6c1cbbd4a933697183cffa4724f5dcf1dd9a11"),
+        ("UD-IQ4_XS", "Qwen3.8-FN-UD-IQ4_XS.basalt", 97645345884,
+         "e277c4326319f578b4095aecef2eb3c18efa58e01d7249af63570835ba8a9850"),
+        ("UD-Q4_K_XL", "Qwen3.8-FN-UD-Q4_K_XL.basalt", 115307561176,
+         "1e33bd4837ec26f5771509e3f8e2ab911af4562264e6fb8e0993d6711da00c01"),
+        ("NVFP4-DQ6_K", "Qwen3.8-FN-NVFP4-DQ6_K.basalt", 131681979197,
+         "177f9b70c63ecd7efd17fc705ad85a8c8253d59e4f04dd10a001b556d15fad33"),
+        ("NVFP4-DQ8", "Qwen3.8-FN-NVFP4-DQ8.basalt", 132367747589,
+         "c96e8f301df7156d0ee7cf6158dd210bbeec4ef8a80418a427826955d0e3fe69"),
+        ("UD-Q5_K_XL", "Qwen3.8-FN-UD-Q5_K_XL.basalt", 162260697835,
+         "16e353d1d1b96b8d8d9e3cef7bb6f05d890f3802d2c1b3226562cd360033f127"),
+        ("UD-Q6_K_XL", "Qwen3.8-FN-UD-Q6_K_XL.basalt", 173138625260,
+         "a5da0dbc3ecc4924ec8452e9f3b00a99271fb06c458caddf1c9fadc97d16f550"),
+        ("Q8_0", "Qwen3.8-FN-Q8_0.basalt", 192197543485,
+         "6cf670388626b714934c977a65fd3b3dff53f124f3695f3eb361e032301e51df"),
+    )),
+    "Inkling 2 Mini": packs("Inkling-2-Mini-Basalt", "c6ce792ccd1c7a6e7732e08e346189699e5dd4c9", (
+        ("NVFP4-MX8", "Inkling-2-Mini-NVFP4-MX8.basalt", 19606374189,
+         "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99"),
+    )),
+    "Gemma 4": packs("Gemma-4-Basalt", "cb6c5e5d400c0a0640bc64974449ac3cb367bb8e", (
+        ("F8", "Gemma-4-12B-it-F8.basalt", 14386134288,
+         "d6d9f4bcf403670d2de631fb151ddc48d4d4dc3308c34c98248938675188d2b8"),
+        ("NVFP4-F8", "Gemma-4-26B-A4B-it-NVFP4-F8.basalt", 18425226881,
+         "47b5c5a4fcabee663544a4a6b1f7551bfe780b4925b02b6f1cd0ff5ae8e2db9d"),
+        ("NVFP4-F8", "Gemma-4-31B-it-NVFP4-F8.basalt", 26128119876,
+         "acafc6548e0ce2ca604c5940c961d114fa126100c2a74376312ced42b0040e2c"),
+    )),
+}
 
 
 class Cancelled(Exception):

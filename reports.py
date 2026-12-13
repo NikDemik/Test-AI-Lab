@@ -38,18 +38,23 @@ def update(out):
              "Указаны максимальные проверенные окна в K (1024 токена). Прочерк означает отсутствие успешной проверки.",
              "Вход — минимальная фактическая длина среди заданий на самом большом пройденном окне. "
              "Верность ответов оценивается отдельно. Частичные наборы исключены.", "",
-             "| Модель | Basalt | ГБ RAM | Карты | Режим | KV | PLE-IO | Vision | Загрузка K | Короткий тест K | Бенчмарк K | Вход | Верно | Ошибки (K) |",
-             "|---|---|---:|---|---|---|---|---|---:|---:|---:|---:|---:|---|"]
+             "| Модель | Basalt | ГБ RAM | Карты | Режим | KV | PLE-IO | Vision | Адаптация | Загрузка K | Короткий тест K | Бенчмарк K | Вход | Верно | Ошибки (K) |",
+             "|---|---|---:|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|"]
     for key, group in sorted(groups.items()):
         probes = [r for r in group if r["stage"] == "probe"]
         loaded = max((r["k"] for r in probes if r["loaded"]), default="—")
         ok = max((r["k"] for r in probes if r["status"] == "ok"), default="—")
-        best = max((r for r in group if r["stage"] == "bench" and r["status"] == "ok"),
-                   key=lambda r: r["k"], default=None)
-        result = ["—"] * 3 if not best else [best["k"], best["min_tokens"],
-                    f"[{best['passed']}/{best['cases']}]({Path(best['folder']).as_posix()}/overall_report.md)"]
-        errors = ", ".join(f"{r['k']} {r['status']}" for r in sorted(group, key=lambda x:x["k"]) if r["status"] != "ok")
-        lines.append("| " + " | ".join(map(str, (*key, loaded, ok, *result, errors or "—"))) + " |")
+        by_adaptation = defaultdict(list)
+        for r in group:
+            if r["stage"] == "bench":
+                by_adaptation["Да" if r.get("adapt_prompts", True) else "Нет"].append(r)
+        for adaptation, runs in sorted((by_adaptation or {"—": []}).items()):
+            best = max((r for r in runs if r["status"] == "ok"), key=lambda r: r["k"], default=None)
+            result = ["—"] * 3 if not best else [best["k"], best["min_tokens"],
+                        f"[{best['passed']}/{best['cases']}]({Path(best['folder']).as_posix()}/overall_report.md)"]
+            errors = ", ".join(f"{r['k']} {r['status']}" for r in sorted(probes + runs, key=lambda x:x["k"])
+                               if r["status"] != "ok")
+            lines.append("| " + " | ".join(map(str, (*key, adaptation, loaded, ok, *result, errors or "—"))) + " |")
     lines += ["", "## Размещение по данным Basalt, ГиБ", "",
               "Загрузка показывает назначения весов при старте. В peer часть весов попадает на вторую карту через ОЗУ. "
               "Столбцы экспертов показывают отдельно занятые слоты GPU и распределение при старте. "
@@ -62,7 +67,8 @@ def update(out):
         if not r["loaded"]:
             continue
         path = Path(r["folder"]).as_posix()
-        test = f"[{r['stage']}]({path}/memory.csv)"
+        label = "bench (оригинал)" if r.get("adapt_prompts") is False else r["stage"]
+        test = f"[{label}]({path}/memory.csv)"
         values = [r.get(field) for field in ("load_gpu0_gib", "load_gpu1_gib", "load_ram_gib",
                   "gpu0_experts_gib", "gpu1_experts_gib", "live_ram_gib", "ssd_experts_gib", "ram_ple_gib", "ssd_ple_gib")]
         cells = [f"{value:.4f}" if value is not None else "—" for value in values]

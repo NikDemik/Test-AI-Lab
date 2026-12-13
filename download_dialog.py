@@ -6,7 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 import webbrowser
 
-from downloads import CATALOG, GIB, REPO, REVISION, Cancelled, acquire
+from downloads import CATALOG, GIB, Cancelled, acquire
 
 
 class DownloadDialog:
@@ -22,7 +22,6 @@ class DownloadDialog:
         w.resizable(False, False)
         w.protocol("WM_DELETE_WINDOW", self.close)
         w.bind("<Escape>", lambda _: self.close())
-        self.choice = tk.IntVar(value=0)
         base = Path(directory) if directory and Path(directory).is_dir() else Path.home() / "Downloads"
         self.folder = tk.StringVar(value=str(base))
         self.info = tk.StringVar()
@@ -30,24 +29,30 @@ class DownloadDialog:
         box = ttk.Frame(w, padding=(22, 18))
         box.pack(fill="both", expand=True)
         box.columnconfigure(0, weight=1)
-        ttk.Label(box, text="Qwen4-35B-A3B", font=("Segoe UI Semibold", 16)).grid(row=0, column=0, sticky="w")
+        ttk.Label(box, text="Скачать модель", font=("Segoe UI Semibold", 16)).grid(row=0, column=0, sticky="w")
         links = ttk.Frame(box)
         links.grid(row=1, column=0, sticky="w", pady=(3, 14))
-        for title, url in (("jesdga  /  Hugging Face ↗", REPO), ("Apache 2.0 ↗", REPO + "/blob/" + REVISION + "/LICENSE")):
+        for title, url in (("jesdga  /  Hugging Face ↗", lambda: self.pack.source),
+                           ("Лицензия ↗", lambda: self.pack.page("LICENSE"))):
             link = ttk.Label(links, text=title, cursor="hand2", foreground="#086454", style="Bold.TLabel")
-            link.bind("<Button-1>", lambda _, address=url: webbrowser.open(address))
+            link.bind("<Button-1>", lambda _, address=url: webbrowser.open(address()))
             link.pack(side="left", padx=(0, 20))
 
-        self.inputs = []
-        descriptions = ("Меньше места на диске", "Больше бит на веса экспертов")
-        for i, pack in enumerate(CATALOG):
-            line = ttk.Frame(box)
-            line.grid(row=2+i, column=0, sticky="ew", pady=4)
-            radio = ttk.Radiobutton(line, text=Path(pack.name).stem, variable=self.choice, value=i)
-            radio.pack(side="left")
-            self.inputs.append(radio)
-            ttk.Label(line, text=f"{pack.size/GIB:.2f} ГиБ", style="Bold.TLabel").pack(side="right")
-            ttk.Label(line, text=descriptions[i], style="Hint.TLabel").pack(side="left", padx=(12, 16))
+        options = ttk.Frame(box)
+        options.grid(row=2, column=0, sticky="ew")
+        options.columnconfigure((0, 1), weight=1)
+        self.family = ttk.Combobox(options, values=tuple(CATALOG), state="readonly", width=22)
+        self.variant = ttk.Combobox(options, state="readonly", width=34, height=12)
+        for i, (title, widget) in enumerate((("Модель", self.family), ("Сборка и квантизация", self.variant))):
+            pad = (0, 12) if not i else 0
+            ttk.Label(options, text=title, style="Bold.TLabel").grid(row=0, column=i, sticky="w", padx=pad)
+            widget.grid(row=1, column=i, sticky="ew", padx=pad, pady=(5, 0))
+        self.inputs = [self.family, self.variant]
+        self.family.bind("<<ComboboxSelected>>", self.select_family)
+        self.variant.bind("<<ComboboxSelected>>", self.refresh)
+        self.family.current(0)
+        self.note = ttk.Label(box, style="Hint.TLabel")
+        self.note.grid(row=3, column=0, sticky="w", pady=(5, 0))
         ttk.Label(box, text="Папка для моделей", style="Bold.TLabel").grid(row=4, column=0, sticky="w", pady=(15, 5))
         path = ttk.Frame(box)
         path.grid(row=5, column=0, sticky="ew")
@@ -71,9 +76,8 @@ class DownloadDialog:
         self.source.pack(side="left", padx=8)
         self.action = ttk.Button(actions, text="Скачать", style="Run.TButton", command=self.start)
         self.action.pack(side="right")
-        self.choice.trace_add("write", self.refresh)
         self.folder.trace_add("write", self.refresh)
-        self.refresh()
+        self.select_family()
         w.update_idletasks()
         x = parent.winfo_rootx() + (parent.winfo_width()-w.winfo_reqwidth())//2
         y = parent.winfo_rooty() + (parent.winfo_height()-w.winfo_reqheight())//2
@@ -81,9 +85,18 @@ class DownloadDialog:
         w.deiconify()
         w.grab_set()
 
+    @property
+    def pack(self):
+        return CATALOG[self.family.get()][self.variant.current()]
+
+    def select_family(self, *_):
+        packs = CATALOG[self.family.get()]
+        self.variant.configure(values=[f"{p.variant}   ·   {p.size/GIB:.2f} ГиБ" for p in packs])
+        self.variant.current(next((i for i, p in enumerate(packs) if p.quant == "NVFP4-DQ6_K"), 0))
+        self.refresh()
+
     def open_source(self):
-        pack = CATALOG[self.choice.get()]
-        webbrowser.open(f"{REPO}/blob/{REVISION}/{pack.name}")
+        webbrowser.open(self.pack.page(self.pack.name))
 
     def browse(self):
         path = filedialog.askdirectory(parent=self.window, initialdir=self.folder.get())
@@ -91,7 +104,17 @@ class DownloadDialog:
             self.folder.set(path)
 
     def refresh(self, *_):
-        pack = CATALOG[self.choice.get()]
+        pack = self.pack
+        if self.family.get() == "Gemma 4":
+            hint = "Текст и изображения"
+            if pack.name.startswith("Gemma-4-12B"):
+                hint = "Только текст"
+            elif pack.name.startswith("Gemma-4-31B"):
+                hint += " · 16 ГБ видеопамяти недостаточно"
+            self.note.configure(text=f"{hint} · одна видеокарта · Basalt 0.6.0+")
+            self.note.grid()
+        else:
+            self.note.grid_remove()
         try:
             offset = pack.partial(Path(self.folder.get())).stat().st_size
         except (ValueError, OSError):
@@ -102,7 +125,7 @@ class DownloadDialog:
         self.action.configure(text="Продолжить" if offset else "Скачать", state="normal")
 
     def show_amount(self, done, speed):
-        size = CATALOG[self.choice.get()].size
+        size = self.pack.size
         percent = min(100, 100*done/size)
         self.bar.configure(value=percent)
         text = f"{done/GIB:.2f} из {size/GIB:.2f} ГиБ   ·   {percent:.1f}%"
@@ -127,7 +150,7 @@ class DownloadDialog:
         for widget in self.inputs:
             widget.configure(state="disabled")
         self.action.configure(text="Остановить", style="Stop.TButton")
-        threading.Thread(target=self.worker, args=(CATALOG[self.choice.get()], folder), daemon=True).start()
+        threading.Thread(target=self.worker, args=(self.pack, folder), daemon=True).start()
         self.window.after(80, self.poll)
 
     def worker(self, pack, folder):
@@ -156,7 +179,7 @@ class DownloadDialog:
                     self.selected(*data)
                 return
             for widget in self.inputs:
-                widget.configure(state="normal")
+                widget.configure(state="readonly" if isinstance(widget, ttk.Combobox) else "normal")
             self.action.configure(style="Run.TButton")
             self.dismiss.configure(state="normal")
             self.refresh()

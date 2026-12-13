@@ -32,7 +32,16 @@ def fit(short, long, offsets, window, count):
     raise RuntimeError(f"Длина промпта {actual} не соответствует цели {target}")
 
 
-def prepare(bench, prepared, k, cases, url, model):
+def check_originals(bench, k, cases):
+    """Fail before loading the model if the requested original files are unavailable."""
+    names = cases or [p.stem for p in (bench / "prompts/short").glob("*.txt")]
+    for case in sorted(names):
+        path = bench / "prompts" / f"{k}K" / (case + ".txt")
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Нет исходного промпта {path}. Выберите другое окно или включите «Адаптация».")
+
+
+def prepare(bench, prepared, k, cases, url, model, *, adapt=True):
     def count(text):
         body = {"model": model, "messages": [{"role": "user", "content": text}], "max_tokens": 128}
         return api(url, "/v1/messages/count_tokens", body, timeout=180)["input_tokens"]
@@ -52,20 +61,26 @@ def prepare(bench, prepared, k, cases, url, model):
         if not row["file"].startswith("prompts/256K/") or (cases and case not in cases):
             continue
         path = bench / "prompts" / level / (case + ".txt")
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
-        tokens = count(text) if text else 0
+        # Preserve source bytes unless a new prompt is actually needed.
+        raw = path.read_bytes() if not adapt or path.is_file() else b""
+        tokens = None
         n = None
-        if not text or tokens > k * 1024 - 128:
+        if adapt and raw:
+            # Match the benchmark reader's universal newline handling.
+            tokens = count(raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n"))
+        if adapt and (not raw or tokens > k * 1024 - 128):
             short = (bench / "prompts/short" / path.name).read_text(encoding="utf-8")
             long = (bench / row["file"]).read_text(encoding="utf-8")
             offsets = [float(t) for t in row["record_offsets_percent"].split()]
             text, tokens, n = fit(short, long, offsets, k * 1024, count)
+            raw = text.encode("utf-8")
         else:
             originals.extend(r for r in rows if r["file"] == f"prompts/{level}/{path.name}")
-        (dest / path.name).write_text(text, encoding="utf-8", newline="\n")
+        (dest / path.name).write_bytes(raw)
         inputs[case] = {"tokens_estimated": tokens, "filler_lines": n,
-                        "sha256": hashlib.sha256(text.encode()).hexdigest()}
-        print(f"  {case}: {tokens} токенов" + (" (адаптация)" if n else ""), flush=True)
+                        "sha256": hashlib.sha256(raw).hexdigest()}
+        detail = f"{tokens} токенов" if adapt else f"исходный файл {level}/{path.name}"
+        print(f"  {case}: {detail}" + (" (адаптация)" if n else ""), flush=True)
     if not inputs or (cases and set(inputs) != set(cases)):
         raise ValueError("Проверьте manifest.csv и список заданий")
     with (prepared / "manifest.csv").open("w", encoding="utf-8", newline="") as f:

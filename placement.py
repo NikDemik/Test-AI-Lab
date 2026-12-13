@@ -3,6 +3,7 @@ import csv
 import json
 import re
 import sys
+from benchmark_log import progress_line
 
 GIB = 1024**3
 
@@ -89,16 +90,29 @@ def run_with_metrics(bench, prepared, folder, url, timeout, placement, temperatu
         order = {name: i for i, name in enumerate(answers)}
         cases = iter(runner.load_level_cases(level, {}, order))
         original = runner.find_new_basalt_request
+        results_path = folder / level.name.lower() / "results.jsonl"
+
+        def progress(*args, **kwargs):
+            if len(args) == 1 and isinstance(args[0], str):
+                args = (progress_line(args[0], results_path),)
+            print(*args, **kwargs)
 
         def measured(*args, **kwargs):
             result, metrics = original(*args, **kwargs)
             record(folder, next(cases)["case_id"], metrics, placement)
             return result, metrics
 
+        # Scope the output adapter to this module and this run only.
+        original_print = vars(runner).get("print")
+        runner.print = progress
         runner.find_new_basalt_request = measured
         try:
             runner.run_benchmark(url, prepared, folder, None, None, temperature, max_tokens, timeout, False)
         finally:
             runner.find_new_basalt_request = original
+            if original_print is None:
+                del runner.print
+            else:
+                runner.print = original_print
     finally:
         sys.path.pop(0)

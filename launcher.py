@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 import lab
+import compatibility
 import manual_args
 from download_dialog import DownloadDialog
 
@@ -35,23 +36,9 @@ SIZES = ("8K", "16K", "32K", "64K", "128K", "256K", "512K", "640K", "768K", "896
 ACCENT, INK, SOFT, EDGE = "#086454", "#172b34", "#526773", "#d9e2e4"
 
 
-def kv_formats(model, dual=False):
-    """Formats documented for the installed model families, by pack name."""
-    name = Path(model).name.lower()
-    if "inkling" in name:
-        return ("int8", "fp16", "fp8", "nvfp4")
-    if name.startswith(("deepseek", "hy4", "ernie")):
-        return ("fp8", "fp16")
-    if name.startswith(("qwen3.8-27b", "qwen3.6-35b")):
-        return ("int8", "fp16") if dual else ("int8", "fp16", "nvfp4", "k8v5")
-    if name.startswith(("qwen4", "qwen3.8-f")):
-        return ("int8", "fp16", "nvfp4", "q4_0", "k8v4", "k8v5")
-    return lab.KV_FORMATS
-
-
 def ple_available(model):
-    # Keep custom/renamed packs selectable. These installed families have no PLE table.
-    return bool(model) and not Path(model).name.lower().startswith(("qwen3.", "inkling", "ernie"))
+    family = compatibility.identify(model).family
+    return bool(model) and family in ("", compatibility.Q4, "DeepSeek", "Hy4")
 
 
 def sibling_engines(path):
@@ -101,6 +88,8 @@ def command(options, output):
             cmd += ["--ple-io", options.get("ple_io", "direct")]
     if suite in ("NIAH", "MH", "IF"):
         cmd += ["--cases", *(f"{suite}-{i:02}" for i in range(1, 5))]
+    if stage == "test" and not options.get("adapt_prompts", True):
+        cmd.append("--no-adapt")
     return cmd
 
 
@@ -124,6 +113,46 @@ def profile_settings(settings):
     if "--api-key" in profile.get("flags", ""):
         profile.update(flags="", manual=False)
     return profile
+
+
+class AdaptationHelp(tk.Label):
+    """Keep the explanation available even when the checkbox is disabled."""
+    def __init__(self, parent):
+        super().__init__(parent, text="ⓘ", font=("Segoe UI Symbol", 13), fg=ACCENT,
+                         bg="white", cursor="question_arrow", takefocus=True)
+        self.tip = None
+        for event in ("<Enter>", "<FocusIn>", "<Button-1>"):
+            self.bind(event, self.show)
+        for event in ("<Leave>", "<FocusOut>", "<Escape>", "<Unmap>"):
+            self.bind(event, self.hide)
+
+    def show(self, event):
+        if self.tip is not None:
+            return
+        self.tip = tip = tk.Toplevel(self)
+        tip.withdraw()
+        tip.overrideredirect(True)
+        tip.attributes("-topmost", True)
+        scale = self.winfo_fpixels("1i") / 96
+        tk.Label(tip, text="Для тестов контекста\n\n"
+                 "Включено — если промпт не помещается или файла нет, программа подгоняет "
+                 "количество нейтрального текста. Задание и факты сохраняются.\n\n"
+                 "Выключено — используется исходный TXT выбранного размера. "
+                 "Если файла нет или запрос не помещается, возможна ошибка.",
+                 bg=INK, fg="white", justify="left", wraplength=round(330 * scale),
+                 padx=14, pady=10, font=("Segoe UI", 10)).pack()
+        tip.update_idletasks()
+        x = self.winfo_rootx() + self.winfo_width() - tip.winfo_reqwidth()
+        y = self.winfo_rooty() + self.winfo_height() + 5
+        if y + tip.winfo_reqheight() > self.winfo_screenheight():
+            y = self.winfo_rooty() - tip.winfo_reqheight() - 5
+        tip.geometry(f"+{x}+{y}")
+        tip.deiconify()
+
+    def hide(self, event):
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
 
 
 class Launcher:
@@ -159,6 +188,7 @@ class Launcher:
         self.context = tk.StringVar(value="8K")
         self.vision = tk.BooleanVar()
         self.benchmark = tk.BooleanVar()
+        self.adapt_prompts = tk.BooleanVar(value=True)
         self.suite = tk.StringVar(value=next(iter(SUITES)))
         self.manual = tk.BooleanVar()
         self.server_url = ""
@@ -272,11 +302,12 @@ class Launcher:
         choices = self.choices = ttk.Frame(body)
         choices.pack(fill="x", pady=(3, 10))
         try:
-            available = lab.gpu_list()[:2]
+            available = lab.gpu_list()
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             available = []
             ttk.Label(choices, text=f"Ошибка nvidia-smi · {exc}", foreground="#ac393e").pack(side="left")
-        for i, card in enumerate(available):
+        self.cards = available
+        for i, card in enumerate(available[:2]):
             enabled = tk.BooleanVar(value=i == 0)
             self.gpu.append(enabled)
             label = f"{i}   {card['name'].removeprefix('NVIDIA ')}   ·   {float(card['memory.total'])/1024:.0f} ГБ"
@@ -290,6 +321,7 @@ class Launcher:
         self.size_box = self.field(ttk.Combobox(settings, textvariable=self.context, values=SIZES, width=7))
         self.kv_box = self.field(ttk.Combobox(settings, textvariable=self.kv, values=lab.KV_FORMATS,
                                                width=7), "readonly")
+        self.kv_box.bind("<<ComboboxSelected>>", self.sync)
         self.ple_box = self.field(ttk.Combobox(settings, textvariable=self.ple_io, values=manual_args.PLE_MODES,
                                                 width=6), "readonly")
         for column, (name, box) in enumerate((("Режим GPU", self.mode_box), ("Контекст", self.size_box),
@@ -297,8 +329,9 @@ class Launcher:
             ttk.Label(settings, text=name).grid(row=0, column=2*column, padx=(0, 5))
             box.grid(row=0, column=2*column+1, padx=(0, 10), sticky="ew")
             settings.columnconfigure(2*column+1, weight=1)
-        self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision,
-                                   command=self.sync)).grid(row=0, column=8)
+        self.vision_box = self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision,
+                                                     command=self.sync))
+        self.vision_box.grid(row=0, column=8)
         self.editor = ttk.Frame(body)
         self.flags = self.field(tk.Text(self.editor, height=4, wrap="word", undo=True,
                                         font=("Consolas", 10), bg="#f5f9fa", fg=INK, relief="flat",
@@ -314,12 +347,18 @@ class Launcher:
         tests.pack(fill="x", pady=(12, 5))
         self.field(ttk.Checkbutton(tests, text="Запускать бенчмарк", variable=self.benchmark,
                                    command=self.sync)).pack(side="left", padx=(0, 18))
-        self.suites = self.field(ttk.Combobox(tests, textvariable=self.suite, values=list(SUITES)), "readonly")
+        self.adapt_help = AdaptationHelp(tests)
+        self.adapt_help.pack(side="right", padx=(3, 0))
+        self.adapt_box = self.field(ttk.Checkbutton(tests, text="Адаптация", variable=self.adapt_prompts))
+        self.adapt_box.pack(side="right", padx=(12, 0))
+        self.suites = self.field(ttk.Combobox(tests, textvariable=self.suite, values=list(SUITES), width=12), "readonly")
         self.suites.pack(side="left", fill="x", expand=True)
         self.suites.bind("<<ComboboxSelected>>", self.sync)
         self.bench_help = self.field(ttk.Button(tests, text="Как установить…", command=self.show_benchmark_help))
         self.bench_link = self.field(ttk.Button(tests, text="GitHub ↗", command=lambda: webbrowser.open(lab.BENCH_URL)))
-        ttk.Label(body, textvariable=self.summary, style="Hint.TLabel").pack(anchor="w", pady=(0, 10))
+        ttk.Label(body, textvariable=self.summary, style="Hint.TLabel").pack(anchor="w")
+        self.compat_label = ttk.Label(body, style="Hint.TLabel", wraplength=round(664 * body.winfo_fpixels("1i") / 96))
+        self.compat_label.pack(anchor="w", pady=(1, 8))
 
         footer = ttk.Frame(body)
         footer.pack(side="bottom", fill="x", pady=(0, 0))
@@ -426,11 +465,15 @@ class Launcher:
             self.dual = profile.get("mode", "Split")
             self.mode.set(self.dual)
             self.context.set(profile.get("context", "8K"))
-            self.kv.set(profile.get("kv", "int8"))
+            model = compatibility.identify(Path(self.models.get()) / (filename or ""))
+            version = compatibility.folder_version(self.engine.get())
+            defaults = compatibility.check(model, version, sum(v.get() for v in self.gpu), self.dual.lower())
+            self.kv.set(profile.get("kv", defaults.formats[0]))
             ple = profile.get("ple_io")
             self.ple_io.set(ple if ple in manual_args.PLE_MODES else "direct")
             self.vision.set(profile.get("vision", False))
             self.benchmark.set(profile.get("benchmark", False))
+            self.adapt_prompts.set(profile.get("adapt_prompts", True))
             suite = profile.get("suite")
             self.suite.set(suite if suite in SUITES else next(iter(SUITES)))
             self.manual.set(profile.get("manual", False))
@@ -467,7 +510,7 @@ class Launcher:
     def fill_flags(self):
         gpu = [str(i) for i, var in enumerate(self.gpu) if var.get()] or ["0"]
         mode = " --gpu-mode " + self.mode.get().lower() if len(gpu) == 2 else ""
-        model = self.model_paths.get(self.model.get(), "")
+        model = Path(self.models.get()) / self.model_paths.get(self.model.get(), "")
         ple = f" --ple-io {self.ple_io.get()}" if ple_available(model) else ""
         vision = lab.vision_target(model, ",".join(gpu), self.vision.get())
         try:
@@ -531,23 +574,30 @@ class Launcher:
             self.dual = self.mode.get()
         self.mode.set(self.dual if count == 2 else "Одна карта" if count else "—")
         self.mode_box.configure(state="readonly" if count == 2 else "disabled")
-        model_path = self.model_paths.get(self.model.get(), "")
+        filename = self.model_paths.get(self.model.get(), "")
+        model_path = Path(self.models.get()) / filename if filename else ""
+        model = compatibility.identify(model_path)
+        version = compatibility.folder_version(self.engine.get())
         has_ple = ple_available(model_path)
         self.ple_box.configure(state="readonly" if has_ple else "disabled")
-        formats = kv_formats(model_path, count == 2)
-        self.kv_box.configure(values=formats)
-        if self.kv.get() not in formats:
-            self.kv.set(formats[0])
         peer = count == 2 and self.mode.get() == "Peer"
         testing = self.benchmark.get()
         self.suites.configure(state="readonly" if testing else "disabled")
         good = bool(self.model_paths and count and not self.scan_timer)
         try:
-            tokens = f"{context_size(self.context.get()) * 1024:,}".replace(",", " ")
+            window = context_size(self.context.get()) * 1024
+            target = lab.vision_target(model_path, "0", self.vision.get())
+            self.vision_box.configure(state="disabled" if model.text_only and not self.vision.get() else "normal")
+            check = compatibility.check(model, version, count, self.mode.get().lower(), self.kv.get(), window,
+                                        vision=target)
+            self.kv_box.configure(values=check.formats)
+            tokens = f"{window:,}".replace(",", " ")
             hint = "После теста сервер остановится" if testing else "Локальный сервер  ·  http://127.0.0.1:8080"
             if has_ple:
                 hint += "   ·   " + ("PLE целиком в ОЗУ" if self.ple_io.get() == "ram" else "PLE с SSD")
-            if lab.vision_target(model_path, "0", self.vision.get()) == "dynamic":
+            if model.text_only:
+                hint += "   ·   Только текст"
+            elif target == "dynamic":
                 hint += "   ·   Зрение: dynamic"
             self.summary.set(f"{tokens} токенов     /     {hint}" if count else "Выберите видеокарту.")
         except ValueError as exc:
@@ -558,9 +608,12 @@ class Launcher:
             good = bool(self.model_paths and not self.scan_timer)
             try:
                 opts = manual_args.parse(self.flags.get("1.0", "end-1c"))
-                if opts.vision not in ("off", "dynamic") and lab.vision_target(model_path, opts.gpu, True) == "dynamic":
+                devices = manual_args.devices(opts, self.cards)
+                check = compatibility.check(model, version, len(devices.split(",")), opts.gpu_mode,
+                                            opts.kv, opts.max_context, opts.extra, vision=opts.vision, ple_io=opts.ple_io)
+                if opts.vision not in ("off", "dynamic") and model.family == compatibility.INK:
                     raise ValueError("Для Inkling укажите --vision dynamic или --vision off.")
-                peer = opts.gpu_mode == "peer" and (opts.gpu == "all" or opts.gpu.count(",") == 1)
+                peer = opts.gpu_mode == "peer" and devices.count(",") == 1
                 details = f"GPU {opts.gpu}   ·   {opts.max_context} токенов"
                 if testing:
                     limit = opts.max_tokens
@@ -575,9 +628,17 @@ class Launcher:
             except ValueError as exc:
                 self.summary.set(str(exc)[:92])
                 good = False
-        if peer and good and Path(self.engine.get()).name.lower() in ("basalt-v0.7.3", "basalt-0.7.3"):
+        if good:
+            description = " · ".join(x for x in (model.family, model.quant, f"Basalt {version}") if x)
+            self.compat_label.configure(text=check.error or check.warning or description + " · Правила KV-кэша по документации",
+                                        foreground="#ac393e" if check.error else "#955408" if check.warning else SOFT)
+            good = not check.error
+        else:
+            self.compat_label.configure(text="")
+        if peer and good and version == "0.7.3":
             self.summary.set(self.summary.get() + "   ·   Peer-exclusive")
         needs_pack = testing and SUITES[self.suite.get()] != "probe"
+        self.adapt_box.configure(state="normal" if needs_pack else "disabled")
         missing = needs_pack and not lab.benchmark_ready()
         if missing:
             self.summary.set("Для этого теста установите LLM Context Benchmark RU.")
@@ -597,7 +658,7 @@ class Launcher:
                     gpu=[i for i, v in enumerate(self.gpu) if v.get()],
                     mode=self.mode.get() if self.mode.get() in ("Split", "Peer") else self.dual,
                     context=self.context.get(), kv=self.kv.get(), ple_io=self.ple_io.get(), vision=self.vision.get(),
-                    benchmark=self.benchmark.get(), suite=self.suite.get(),
+                    benchmark=self.benchmark.get(), suite=self.suite.get(), adapt_prompts=self.adapt_prompts.get(),
                     manual=self.manual.get(), flags=self.flags.get("1.0", "end-1c").strip())
 
     def open_folder(self):
@@ -680,6 +741,8 @@ class Launcher:
         self.browser.configure(state="disabled")
         if self.stopping:
             text = "Остановлено"
+        elif self.result and self.result.get("context_errors"):
+            text = f"Превышен контекст · {self.result['context_errors']} из {self.result['cases']}"
         elif code:
             text = "Ошибка запуска или теста"
         elif self.result and self.result["cases"]:

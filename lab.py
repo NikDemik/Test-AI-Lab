@@ -15,8 +15,11 @@ import tempfile
 import time
 import zlib
 import manual_args
+import compatibility
+from compatibility import KV_FORMATS
 
 from basalt_host import HOST, api, available_port, gpu_list, memory, server, wait_ready
+from benchmark_log import context_error
 from placement import load_map, record, run_with_metrics, snapshot
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +30,6 @@ BENCH_FILES = ("run_context_benchmark.py", "collect_basalt_stats.py", "save_envi
 DEFAULT_MODELS = Path(r"F:\AI\models")
 DEFAULT_ENGINE = Path(r"G:\AI\App\basalt-v0.7.2")
 DEFAULT_MODEL = "Qwen4-35B-A3B-NVFP4-U"
-KV_FORMATS = ("int8", "fp16", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8")
 MODES = {"gpu0": "0", "gpu1": "1", "split": "0,1", "peer": "0,1"}
 
 
@@ -53,12 +55,14 @@ def parse_args():
     p.add_argument("--model", default=DEFAULT_MODEL, help="имя файла, с расширением или без, либо all")
     p.add_argument("--mode", nargs="+", choices=MODES)
     p.add_argument("--vision", choices=["off", "on"], nargs="+", default=["off", "on"])
-    p.add_argument("--kv", type=str.lower, choices=KV_FORMATS, default="int8", help="формат KV-кэша")
+    p.add_argument("--kv", type=str.lower, choices=KV_FORMATS, help="формат KV-кэша (Gemma 4 — fp16, остальные — int8)")
     p.add_argument("--ple-io", type=str.lower, choices=manual_args.PLE_MODES, help="чтение таблицы PLE с SSD или из ОЗУ")
     p.add_argument("--ram", type=int, help="проверить объём установленной ОЗУ в ГиБ")
     p.add_argument("--max-k", type=int, default=1024)
     p.add_argument("--contexts", type=int, nargs="+", help="размеры в K, например 8 16 32")
     p.add_argument("--cases", nargs="+", help="только эти задания, например NIAH-01 IF-03")
+    p.add_argument("--no-adapt", dest="adapt_prompts", action="store_false",
+                   help="брать исходные TXT выбранного размера без адаптации промптов")
     p.add_argument("--retry", action="store_true", help="повторить неудачные попытки")
     p.add_argument("--startup-timeout", type=int, default=600)
     p.add_argument("--timeout", type=int, default=3600, help="секунд на запрос")
@@ -124,8 +128,7 @@ def engine_version(directory):
             return match[1]
     except (OSError, subprocess.SubprocessError):
         pass
-    match = re.fullmatch(r"basalt-v?(\d+\.\d+\.\d+)", directory.name, re.I)
-    return match[1] if match else "unknown"
+    return compatibility.folder_version(directory)
 
 
 def configure_peer(cfg, version, devices, extra=()):
@@ -140,16 +143,18 @@ def configure_peer(cfg, version, devices, extra=()):
 
 
 def vision_target(model, gpu, enabled):
-    """Inkling encodes images in the engine, without a separate GPU encoder."""
+    """Inkling and multimodal Gemma packs encode images inside the engine."""
     if not enabled:
         return "off"
-    if Path(model).name.lower().startswith("inkling"):
+    if compatibility.identify(model).family in (compatibility.INK, compatibility.GEMMA):
         return "dynamic"
     return gpu.split(",")[-1]
 
 
-def configuration(model, mode, vision, k, port, kv="int8", version=None, ple_io=None):
+def configuration(model, mode, vision, k, port, kv=None, version=None, ple_io=None):
     gpu = MODES[mode]
+    if kv is None:
+        kv = compatibility.identify(model).default_kv
     entry = {"model": str(model), "alias": model.stem, "gpu": gpu, "kv": kv,
              "max-context": k * 1024, "reasoning-effort": "none", "fit-max-tokens": True,
              "max-running": 1, "vision": vision_target(model, gpu, vision == "on")}
@@ -170,7 +175,7 @@ def config_for(args, spec, port, devices):
         cfg = manual_args.config(model, opts, port)
         configure_peer(cfg, args.version, devices, opts.extra)
         return cfg
-    return configuration(model, mode, vision, k, port, getattr(args, "kv", "int8"),
+    return configuration(model, mode, vision, k, port, getattr(args, "kv", None),
                          getattr(args, "version", None), getattr(args, "ple_io", None))
 
 
@@ -213,7 +218,8 @@ def benchmark(args, url, row, folder, placement):
     from prompts import prepare
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         prepared = Path(temp)
-        info = prepare(BENCH, prepared, row["k"], args.cases, url, row.get("alias") or row["model"])
+        info = prepare(BENCH, prepared, row["k"], args.cases, url, row.get("alias") or row["model"],
+                       adapt=args.adapt_prompts)
         save(folder / "inputs.json", info)
         run_with_metrics(BENCH, prepared, folder, url, args.timeout, placement,
                          row["temperature"], row["max_tokens"])
@@ -226,9 +232,16 @@ def benchmark(args, url, row, folder, placement):
                prefill=stats.get("prefill_tok_s", {}).get("median"), decode=stats.get("decode_tok_s", {}).get("median"),
                ttft=stats.get("ttft_s", {}).get("median"))
     if row["errors"] or row["truncated"] or row["cases"] != len(info):
+        row["context_errors"] = sum(bool(context_error(c.get("error"))) for c in level["cases"])
+        if row["context_errors"]:
+            count = row["context_errors"]
+            detail = f"Превышен размер контекста в {count} из {row['cases']} заданий."
+            if not args.adapt_prompts:
+                detail += " Для подгонки длины промптов включите флажок «Адаптация»."
+            raise RuntimeError(detail)
         raise RuntimeError(next((c["error"] for c in level["cases"] if c.get("error")),
                                 "Усечённый ответ или неполный прогон"))
-    if row["min_tokens"] < (row["k"] * 1024 - 512) * 0.90:
+    if args.adapt_prompts and row["min_tokens"] < (row["k"] * 1024 - 512) * 0.90:
         raise RuntimeError("Фактический вход слишком короткий для этого окна. Проверьте results.csv.")
 
 
@@ -256,7 +269,7 @@ def execute(args, stage, run_dir, spec, cards, ram):
     port = available_port(desired, host)
     cfg = config_for(args, spec, port, devices)
     row["version"] = args.version
-    row["kv"] = opts.kv if opts else args.kv
+    row["kv"] = cfg["models"][0].get("kv")
     row["ple_io"] = cfg.get("engine", {}).get("ple-io")
     row["peer_exclusive"] = bool(cfg.get("engine", {}).get("peer-exclusive")
                                  or (opts and "--peer-exclusive" in opts.extra))
@@ -277,6 +290,14 @@ def execute(args, stage, run_dir, spec, cards, ram):
     start = time.monotonic()
     step = "start"
     try:
+        if stage == "bench":
+            row["adapt_prompts"] = args.adapt_prompts
+            print("Адаптация промптов · " + ("включена" if args.adapt_prompts else "выключена"), flush=True)
+            if not args.adapt_prompts:
+                from prompts import check_originals
+                step = "prompts"
+                check_originals(BENCH, k, args.cases)
+                step = "start"
         with server(args.engine, folder, opts.extra if opts else ()) as proc:
             health = wait_ready(proc, url, cfg["models"][0], args.startup_timeout, folder / "server.log",
                                 lazy=bool(opts and opts.lazy))
@@ -336,7 +357,8 @@ def execute(args, stage, run_dir, spec, cards, ram):
     row["duration_s"] = round(time.monotonic() - start, 2)
     save(folder / "result.json", row)
     save(run_dir / (stage + ".json"), row)
-    gui_event("result", status=row["status"], passed=row.get("passed"), cases=row.get("cases"))
+    gui_event("result", status=row["status"], passed=row.get("passed"), cases=row.get("cases"),
+              context_errors=row.get("context_errors", 0))
     print(f"  {row['status']}  {row['duration_s']} с  {folder}", flush=True)
     return row
 
@@ -348,6 +370,37 @@ def run_id(args, spec, cards, ram):
            cards, ram]
     suffix = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
     return args.out / "runs" / f"{model.stem[:36]}-{ram}-{mode}-{vision}-{k}K-{suffix}"
+
+
+def compatible_specs(args, specs, cards):
+    """Keep runnable members of a CLI series and explain every omitted combination."""
+    valid, notices = [], set()
+    opts = args.manual
+    for spec in specs:
+        path, mode, vision, k = spec
+        devices = manual_args.devices(opts, cards) if opts else MODES[mode]
+        model = compatibility.identify(path)
+        target = opts.vision if opts else vision_target(path, devices, vision == "on")
+        result = compatibility.check(model, args.version, len(devices.split(",")), mode,
+                                     opts.kv if opts else args.kv or model.default_kv,
+                                     opts.max_context if opts else int(k * 1024),
+                                     opts.extra if opts else (), vision=target,
+                                     ple_io=opts.ple_io if opts else getattr(args, "ple_io", None))
+        if opts and model.family == compatibility.INK and opts.vision not in ("off", "dynamic"):
+            raise ValueError("Для Inkling укажите --vision dynamic или --vision off.")
+        if result.error:
+            if len(specs) == 1:
+                raise ValueError(result.error)
+            notices.add(f"Пропуск · {path.name} · {mode} · {k}K · vision {vision} · {result.error}")
+        else:
+            if result.warning:
+                notices.add(f"Внимание · {path.name} · {result.warning}")
+            valid.append(spec)
+    for notice in sorted(notices):
+        print(notice, flush=True)
+    if not valid:
+        raise ValueError("Нет совместимых комбинаций. Проверьте параметры запуска.")
+    return valid
 
 
 def main():
@@ -385,12 +438,13 @@ def main():
             raise ValueError("Для ручного запуска выберите одну модель.")
         print(f"GPU {devices} · окно {opts.max_context} · зрение {opts.vision}")
     specs = list(product(models, modes, dict.fromkeys(args.vision), contexts))
+    if args.stage in ("serve", "test") and len(specs) != 1:
+        raise ValueError("Укажите один --mode, --vision и --contexts для выбранного действия.")
+    specs = compatible_specs(args, specs, cards)
     print("Контекст, K:", *contexts, "\nМодели:", *(m.stem for m in models))
     print(f"{ram} ГБ | {', '.join(modes)} | vision {', '.join(args.vision)} | комбинаций: {len(specs)}")
     if args.stage == "plan":
         return 0
-    if args.stage in ("serve", "test") and len(specs) != 1:
-        raise ValueError("Укажите один --mode, --vision и --contexts для выбранного действия.")
     import msvcrt
     args.out.mkdir(parents=True, exist_ok=True)
     with (ROOT / ".lab.lock").open("a+b") as lock:
@@ -426,6 +480,9 @@ def run_stages(args, specs, cards, ram):
                 if json.loads(prerequisite.read_text(encoding="utf-8"))["status"] != "ok":
                     skipped += 1
                     continue
+            # Both modes share a probe but must not reuse each other's benchmark.
+            if stage == "bench" and not args.adapt_prompts:
+                run_dir = run_dir.with_name(run_dir.name + "-original")
             if stage == "bench" and args.cases:
                 run_dir = run_dir / ("subset-" + hashlib.sha256(str(args.cases).encode()).hexdigest()[:10])
             result = run_dir / (stage + ".json")

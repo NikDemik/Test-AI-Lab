@@ -1,5 +1,6 @@
 # Test AI Lab — локальные настройки и результаты
 /launcher.json
+/model_profiles.json
 /.lab.lock
 /manual/
 /results/

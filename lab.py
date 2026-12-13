@@ -139,11 +139,20 @@ def configure_peer(cfg, version, devices, extra=()):
             engine[name] = True
 
 
+def vision_target(model, gpu, enabled):
+    """Inkling encodes images in the engine, without a separate GPU encoder."""
+    if not enabled:
+        return "off"
+    if Path(model).name.lower().startswith("inkling"):
+        return "dynamic"
+    return gpu.split(",")[-1]
+
+
 def configuration(model, mode, vision, k, port, kv="int8", version=None, ple_io=None):
     gpu = MODES[mode]
     entry = {"model": str(model), "alias": model.stem, "gpu": gpu, "kv": kv,
              "max-context": k * 1024, "reasoning-effort": "none", "fit-max-tokens": True,
-             "max-running": 1, "vision": gpu.split(",")[-1] if vision == "on" else "off"}
+             "max-running": 1, "vision": vision_target(model, gpu, vision == "on")}
     if "," in gpu:
         entry["gpu-mode"] = mode
     cfg = {"version": 2, "models": [entry], "engine": {"resident-experts": True, "ram-reserve-mib": 1024},

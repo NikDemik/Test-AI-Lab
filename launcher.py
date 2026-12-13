@@ -22,6 +22,7 @@ APP_ID = "TestAILab.Launcher"
 ICON = lab.ROOT / "test-ai-lab.ico"
 
 PREFS = lab.ROOT / "launcher.json"
+PROFILES = lab.ROOT / "model_profiles.json"
 OUTPUT = lab.ROOT / "manual"
 SUITES = {
     "Контекст · все 12 заданий": "all",
@@ -103,14 +104,26 @@ def command(options, output):
     return cmd
 
 
-def preferences():
+def preferences(path):
     try:
-        data = json.loads(PREFS.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return data
     except (OSError, ValueError):
         pass
     return {}
+
+
+def model_key(folder, filename):
+    # The same pack can be selected from its own folder or any parent.
+    return os.path.normcase(os.path.abspath(os.path.join(folder, filename)))
+
+
+def profile_settings(settings):
+    profile = {k: v for k, v in settings.items() if k not in ("models", "file")}
+    if "--api-key" in profile.get("flags", ""):
+        profile.update(flags="", manual=False)
+    return profile
 
 
 class Launcher:
@@ -124,30 +137,36 @@ class Launcher:
         self.scan_timer = None
         self.model_paths = {}
         self.inputs = []
-        prefs = preferences()
+        prefs = preferences(PREFS)
+        self.profiles = preferences(PROFILES)
+        self.drafts = {}
+        self.current_key = None
+        self.restoring = False
+        if prefs.get("file") and prefs.get("models") and "gpu" in prefs:
+            # Old versions shared a single editor. Hidden flags may belong to another model.
+            legacy = profile_settings(prefs)
+            if not legacy.get("manual"):
+                legacy["flags"] = ""
+            self.profiles.setdefault(model_key(prefs["models"], prefs["file"]), legacy)
         self.models = tk.StringVar(value=prefs.get("models", str(lab.DEFAULT_MODELS)))
         self.engine = tk.StringVar(value=prefs.get("engine", str(lab.DEFAULT_ENGINE)))
         self.model = tk.StringVar()
         self.preferred = prefs.get("file", lab.DEFAULT_MODEL + ".basalt")
-        self.dual = prefs.get("mode", "Split")
+        self.dual = "Split"
         self.mode = tk.StringVar(value=self.dual)
-        self.kv = tk.StringVar(value=prefs.get("kv", "int8"))
-        ple = prefs.get("ple_io")
-        self.ple_io = tk.StringVar(value=ple if ple in manual_args.PLE_MODES else "direct")
-        self.context = tk.StringVar(value=prefs.get("context", "8K"))
-        self.vision = tk.BooleanVar(value=prefs.get("vision", False))
-        self.benchmark = tk.BooleanVar(value=prefs.get("benchmark", False))
-        self.suite = tk.StringVar(value=prefs.get("suite", next(iter(SUITES))))
-        if self.suite.get() not in SUITES:
-            self.suite.set(next(iter(SUITES)))
-        self.manual = tk.BooleanVar(value=prefs.get("manual", False))
+        self.kv = tk.StringVar(value="int8")
+        self.ple_io = tk.StringVar(value="direct")
+        self.context = tk.StringVar(value="8K")
+        self.vision = tk.BooleanVar()
+        self.benchmark = tk.BooleanVar()
+        self.suite = tk.StringVar(value=next(iter(SUITES)))
+        self.manual = tk.BooleanVar()
         self.server_url = ""
         self.gpu = []
         self.status = tk.StringVar(value="Готов к запуску")
         self.summary = tk.StringVar()
         self.setup_window()
-        self.build(prefs)
-        self.switch_editor()
+        self.build()
         self.models.trace_add("write", self.schedule_scan)
         self.context.trace_add("write", self.sync)
         self.ple_io.trace_add("write", self.sync)
@@ -198,7 +217,7 @@ class Launcher:
         widget.configure(state=state)
         return widget
 
-    def build(self, prefs):
+    def build(self):
         r = self.root
         body = ttk.Frame(r, padding=(24, 16, 24, 18))
         body.pack(fill="both", expand=True)
@@ -235,7 +254,7 @@ class Launcher:
                 row=i, column=2, padx=(8, 0), sticky="ew")
         ttk.Label(paths, text="Модель").grid(row=2, column=0, sticky="w")
         self.files = self.field(ttk.Combobox(paths, textvariable=self.model), "readonly")
-        self.files.bind("<<ComboboxSelected>>", self.sync)
+        self.files.bind("<<ComboboxSelected>>", self.select_model)
         self.files.grid(row=2, column=1, sticky="ew", pady=4)
         self.field(ttk.Button(paths, text="Обновить", command=self.scan)).grid(
             row=2, column=2, padx=(8, 0), sticky="ew")
@@ -258,7 +277,7 @@ class Launcher:
             available = []
             ttk.Label(choices, text=f"Ошибка nvidia-smi · {exc}", foreground="#ac393e").pack(side="left")
         for i, card in enumerate(available):
-            enabled = tk.BooleanVar(value=i in prefs.get("gpu", [0]))
+            enabled = tk.BooleanVar(value=i == 0)
             self.gpu.append(enabled)
             label = f"{i}   {card['name'].removeprefix('NVIDIA ')}   ·   {float(card['memory.total'])/1024:.0f} ГБ"
             self.field(ttk.Checkbutton(choices, text=label, variable=enabled, command=self.sync)).pack(
@@ -278,13 +297,13 @@ class Launcher:
             ttk.Label(settings, text=name).grid(row=0, column=2*column, padx=(0, 5))
             box.grid(row=0, column=2*column+1, padx=(0, 10), sticky="ew")
             settings.columnconfigure(2*column+1, weight=1)
-        self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision)).grid(row=0, column=8)
+        self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision,
+                                   command=self.sync)).grid(row=0, column=8)
         self.editor = ttk.Frame(body)
         self.flags = self.field(tk.Text(self.editor, height=4, wrap="word", undo=True,
                                         font=("Consolas", 10), bg="#f5f9fa", fg=INK, relief="flat",
                                         highlightthickness=1, highlightbackground=EDGE,
                                         highlightcolor=ACCENT, padx=8, pady=5))
-        self.flags.insert("1.0", prefs.get("flags", ""))
         bar = ttk.Scrollbar(self.editor, command=self.flags.yview)
         bar.pack(side="right", fill="y")
         self.flags.configure(yscrollcommand=bar.set)
@@ -309,6 +328,8 @@ class Launcher:
         self.browser = ttk.Button(footer, text="Открыть Basalt", state="disabled",
                                   command=lambda: webbrowser.open(self.server_url))
         self.browser.pack(side="left", padx=8)
+        self.save_button = self.field(ttk.Button(footer, text="Сохранить профиль", command=self.save_profile))
+        self.save_button.pack(side="left")
         self.action = ttk.Button(footer, style="Run.TButton", command=self.toggle)
         self.action.pack(side="right")
         panel = tk.Frame(body, bg="#14262e", padx=12, pady=9)
@@ -346,7 +367,7 @@ class Launcher:
         for label, name in self.model_paths.items():
             if name == relative:
                 self.model.set(label)
-                self.sync()
+                self.select_model()
                 self.status.set("Модель найдена" if existing else "Модель скачана")
                 self.write(f"{self.status.get()} · SHA-256 совпадает · {path}")
                 return
@@ -357,6 +378,7 @@ class Launcher:
             self.root.after_cancel(self.scan_timer)
         self.scan_timer = self.root.after(500, self.scan)
         self.action.configure(state="disabled")
+        self.save_button.configure(state="disabled")
 
     def scan(self):
         if self.scan_timer:
@@ -375,13 +397,67 @@ class Launcher:
         except OSError as exc:
             self.write(str(exc))
         self.files.configure(values=list(self.model_paths))
-        selected = next((name for name, path in self.model_paths.items() if path == previous), None)
+        selected = next((name for name, path in self.model_paths.items()
+                         if model_key(base, path) == self.current_key), None)
+        if not selected:
+            selected = next((name for name, path in self.model_paths.items() if path == previous), None)
         if not selected:
             selected = next((name for name, path in self.model_paths.items()
                              if Path(path).name == Path(previous).name), None)
         self.model.set(selected or next(iter(self.model_paths), "Файлы .basalt не найдены"))
         self.write(f"Моделей в папке и подпапках · {len(self.model_paths)}")
+        self.select_model()
+
+    def select_model(self, *_):
+        filename = self.model_paths.get(self.model.get())
+        key = model_key(self.models.get(), filename) if filename else None
+        if key == self.current_key:
+            self.sync()
+            return
+        if self.current_key:
+            self.drafts[self.current_key] = profile_settings(self.options())
+        self.current_key = key
+        profile = self.drafts.get(key, self.profiles.get(key, {}))
+        self.restoring = True
+        try:
+            self.engine.set(profile.get("engine", self.engine.get()))
+            for i, var in enumerate(self.gpu):
+                var.set(i in profile.get("gpu", [0]))
+            self.dual = profile.get("mode", "Split")
+            self.mode.set(self.dual)
+            self.context.set(profile.get("context", "8K"))
+            self.kv.set(profile.get("kv", "int8"))
+            ple = profile.get("ple_io")
+            self.ple_io.set(ple if ple in manual_args.PLE_MODES else "direct")
+            self.vision.set(profile.get("vision", False))
+            self.benchmark.set(profile.get("benchmark", False))
+            suite = profile.get("suite")
+            self.suite.set(suite if suite in SUITES else next(iter(SUITES)))
+            self.manual.set(profile.get("manual", False))
+            self.flags.delete("1.0", "end")
+            self.flags.insert("1.0", profile.get("flags", ""))
+            self.switch_editor()
+            self.flags.edit_reset()
+        finally:
+            self.restoring = False
+        self.status.set("Профиль загружен" if key in self.profiles else "Новый профиль" if key else "Выберите модель")
         self.sync()
+
+    def save_profile(self):
+        if not self.current_key or self.scan_timer:
+            return
+        settings = self.options()
+        if "--api-key" in settings["flags"]:
+            self.write("Строка с ключом API не сохранена в профиле.")
+        try:
+            profiles = {**self.profiles, self.current_key: profile_settings(settings)}
+            lab.save(PROFILES, profiles)
+            self.profiles = profiles
+            lab.save(PREFS, {k: settings[k] for k in ("models", "engine", "file")})
+        except OSError as exc:
+            self.write(f"Не удалось сохранить настройки · {exc}")
+            return
+        self.status.set("Профиль сохранён")
 
     def on_edit(self, *_):
         if self.flags.edit_modified():
@@ -391,8 +467,9 @@ class Launcher:
     def fill_flags(self):
         gpu = [str(i) for i, var in enumerate(self.gpu) if var.get()] or ["0"]
         mode = " --gpu-mode " + self.mode.get().lower() if len(gpu) == 2 else ""
-        ple = f" --ple-io {self.ple_io.get()}" if ple_available(self.model_paths.get(self.model.get())) else ""
-        vision = gpu[-1] if self.vision.get() else "off"
+        model = self.model_paths.get(self.model.get(), "")
+        ple = f" --ple-io {self.ple_io.get()}" if ple_available(model) else ""
+        vision = lab.vision_target(model, ",".join(gpu), self.vision.get())
         try:
             window = context_size(self.context.get()) * 1024
         except ValueError:
@@ -429,6 +506,7 @@ class Launcher:
         box.pack(expand=True, fill="both")
         box.insert("end", "Введите параметры после basalt serve. Модель и конфигурацию подставляет окно.\n"
                    "Кнопка «Из формы» заменяет текст текущими настройками обычного режима.\n"
+                   "Профиль сохраняется для выбранного файла модели. Для зрения Inkling используйте --vision dynamic.\n"
                    "--max-context 32768 задаёт окно в токенах. --max-tokens 512 ограничивает ответ в тестах.\n"
                    "--ple-io direct читает таблицу PLE с SSD, --ple-io ram загружает её целиком в ОЗУ.\n"
                    "Для обычного сервера лимит ответа задаётся клиентом.\n\n"
@@ -446,7 +524,7 @@ class Launcher:
         self.sync()
 
     def sync(self, *_):
-        if self.proc:
+        if self.proc or self.restoring:
             return
         count = sum(x.get() for x in self.gpu)
         if self.mode.get() in ("Split", "Peer"):
@@ -469,6 +547,8 @@ class Launcher:
             hint = "После теста сервер остановится" if testing else "Локальный сервер  ·  http://127.0.0.1:8080"
             if has_ple:
                 hint += "   ·   " + ("PLE целиком в ОЗУ" if self.ple_io.get() == "ram" else "PLE с SSD")
+            if lab.vision_target(model_path, "0", self.vision.get()) == "dynamic":
+                hint += "   ·   Зрение: dynamic"
             self.summary.set(f"{tokens} токенов     /     {hint}" if count else "Выберите видеокарту.")
         except ValueError as exc:
             self.summary.set(str(exc))
@@ -478,6 +558,8 @@ class Launcher:
             good = bool(self.model_paths and not self.scan_timer)
             try:
                 opts = manual_args.parse(self.flags.get("1.0", "end-1c"))
+                if opts.vision not in ("off", "dynamic") and lab.vision_target(model_path, opts.gpu, True) == "dynamic":
+                    raise ValueError("Для Inkling укажите --vision dynamic или --vision off.")
                 peer = opts.gpu_mode == "peer" and (opts.gpu == "all" or opts.gpu.count(",") == 1)
                 details = f"GPU {opts.gpu}   ·   {opts.max_context} токенов"
                 if testing:
@@ -507,6 +589,7 @@ class Launcher:
                 button.pack_forget()
         self.action.configure(text="Запустить тест" if testing else "Запустить модель",
                               style="Run.TButton", state="normal" if good else "disabled")
+        self.save_button.configure(state="normal" if self.current_key and not self.scan_timer else "disabled")
         self.output.configure(state="normal" if self.folder.is_dir() else "disabled")
 
     def options(self):
@@ -540,13 +623,7 @@ class Launcher:
             self.status.set("Проверьте параметры")
             return
         self.write("Запуск Basalt…", clear=True)
-        try:
-            if "--api-key" in settings["flags"]:
-                settings = dict(settings, flags="", manual=False)
-                self.write("Строка с ключом API не сохранена в настройках.")
-            lab.save(PREFS, settings)
-        except OSError as exc:
-            self.write(f"Не удалось сохранить настройки · {exc}")
+        self.save_profile()
         self.folder = folder
         self.result = None
         self.stopping = False

@@ -1,7 +1,7 @@
 @echo off
 setlocal
-if exist "%~dp0runtime\python.exe" set "PATH=%~dp0runtime;%PATH%"
-pushd "%~dp0" || exit /b 1
+pushd "%~dp0.." || exit /b 1
+if exist "runtime\python.exe" set "PATH=%CD%\runtime;%PATH%"
 set PYTHONUTF8=1
 set PYTHONDONTWRITEBYTECODE=1
 chcp 65001 >nul

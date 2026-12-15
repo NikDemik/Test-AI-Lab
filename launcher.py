@@ -15,6 +15,7 @@ import webbrowser
 import lab
 import compatibility
 import manual_args
+from benchmark_results import BenchmarkResults, read_summary
 from download_dialog import DownloadDialog
 from engine_dialog import EngineDialog
 import engine_manager as em
@@ -889,6 +890,16 @@ class Launcher:
         for widget, state in self.inputs:
             widget.configure(state=state)
         self.sync()
+        if not (self.stopping or self.closing) and self.result and self.result.get("stage") == "bench":
+            path = self.folder / "overall_summary.json"
+            if code and not path.is_file():
+                return
+            try:
+                report = read_summary(path)
+            except (OSError, ValueError) as exc:
+                self.write(f"Не удалось открыть таблицу из {path.name} · {exc}")
+            else:
+                BenchmarkResults(self.root, report, failed=bool(code))
 
     def stop(self):
         self.stopping = True

@@ -16,8 +16,9 @@ DIST = ROOT / "dist"
 NAME = f"Test-AI-Lab-Windows-v{VERSION}"
 FILES = ("launcher.py", "download_dialog.py", "downloads.py", "lab.py", "compatibility.py",
          "manual_args.py", "manual-parameters-0.8.0.txt", "placement.py", "reports.py", "prompts.py", "benchmark_log.py",
-         "basalt_host.py", "engine_env.py", "engine_manager.py", "engine_dialog.py",
-         "test-ai-lab.ico", "README.md", "LICENSE", "run.cmd", "32GB.cmd", "64GB.cmd", "Test AI Lab.cmd")
+         "basalt_host.py", "engine_env.py", "engine_manager.py", "engine_dialog.py", "benchmark_results.py",
+         "test-ai-lab.ico", "README.md", "LICENSE", "Test AI Lab.cmd",
+         "manual-tests/run.cmd", "manual-tests/32GB.cmd", "manual-tests/64GB.cmd")
 
 
 def build():
@@ -29,7 +30,9 @@ def build():
         runtime = app / "runtime"
         runtime.mkdir(parents=True)
         for file in FILES:
-            shutil.copy2(ROOT / file, app)
+            target = app / file
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / file, target)
         for file in ("python.exe", "pythonw.exe", "python3.dll", f"python3{sys.version_info.minor}.dll",
                      "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt"):
             shutil.copy2(BASE / file, runtime)
@@ -47,6 +50,8 @@ def build():
                         "import launcher,engine_dialog,tkinter,ensurepip,ssl,sys;"
                         "assert sys.prefix.lower()==str(launcher.lab.ROOT/'runtime').lower();"
                         "w=tkinter.Tk();w.withdraw();w.destroy()"], cwd=app, env=env, check=True)
+        subprocess.run([os.environ["COMSPEC"], "/d", "/c", r"manual-tests\run.cmd", "--help"],
+                       cwd=app, env=env, stdout=subprocess.DEVNULL, check=True)
         subprocess.run([runtime/"python.exe", "-I", "-m", "venv", Path(temp)/"env"], env=env, check=True)
         subprocess.run([Path(temp)/"env/Scripts/python.exe", "-I", "-m", "pip", "--version"], env=env, check=True)
         archive = Path(temp) / (NAME + ".zip")

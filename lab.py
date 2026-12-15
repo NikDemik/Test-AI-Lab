@@ -358,7 +358,7 @@ def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
     row["duration_s"] = round(time.monotonic() - start, 2)
     save(folder / "result.json", row)
     save(run_dir / (stage + ".json"), row)
-    gui_event("result", status=row["status"], passed=row.get("passed"), cases=row.get("cases"),
+    gui_event("result", stage=stage, status=row["status"], passed=row.get("passed"), cases=row.get("cases"),
               context_errors=row.get("context_errors", 0))
     print(f"  {row['status']}  {row['duration_s']} с  {folder}", flush=True)
     return row

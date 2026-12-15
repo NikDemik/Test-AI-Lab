@@ -1,28 +1,61 @@
-# Test AI Lab — локальные настройки и результаты
+# Локальные настройки и профили Test AI Lab
 /launcher.json
 /model_profiles.json
+/engine_settings.json
 /.lab.lock
+
+# Прогоны и проверки. В manual-tests/ хранятся исходные CMD-сценарии.
 /manual/
 /results/
 /checks/
-/engines/
-/models/
-/downloads/
-/engine_settings.json
 
-# Запуски и отчёты при нестандартном --out
+# Отчёты и метрики при нестандартном --out
 runs/
+.run-id
 summary.csv
 limits.md
+overall_summary.json
+overall_report.md
+results.jsonl
+results.csv
+samples.jsonl
+baseline_metrics.json
+latest_metrics.json
+memory.csv
+*.totals.json
+*.totals.prev.json
 .cache/
 *.log
+*.log.*
 *.tmp
 
-# Модели, незавершённые загрузки и файлы с ошибкой SHA-256
+# Установки Basalt, архивы и временные папки установщика
+/engines/
+/downloads/
+basalt-v[0-9]*.[0-9]*.[0-9]*/
+basalt-v*-windows-*.zip
+.basalt-*/
+.test-ai-lab.json
+
+# Модели и незавершённые загрузки
+/models/
 *.basalt
+*.basalt.part
 *.basalt.*.part
 *.basalt.*.lock
 *.basalt.*.bad
+*.gguf
+*.safetensors
+*.crdownload
+*.partial
+
+# Переносимая сборка Windows
+/runtime/
+/Test AI Lab.exe
+Test-AI-Lab-Windows-*.zip
+build/
+dist/
+*.pdb
 
 # Python и локальные окружения
 __pycache__/
@@ -33,9 +66,8 @@ venv/
 .mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
-build/
-dist/
 *.egg-info/
 .env
 .env.*
@@ -44,5 +76,9 @@ dist/
 # Локальные файлы Windows и редакторов
 Thumbs.db
 Desktop.ini
+.DS_Store
+*.bak
+*.swp
+*~
 .idea/
 .vscode/

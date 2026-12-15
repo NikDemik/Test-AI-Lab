@@ -21,4 +21,6 @@ def engine_env(engine):
 
 def missing_dlls(engine):
     paths = [Path(engine) / "bin"] + [Path(p.strip('"')) for p in engine_env(engine)["PATH"].split(os.pathsep) if p]
-    return [dll for dll in DLLS if not any((p / dll).is_file() for p in paths)]
+    # Basalt 0.8.0 switched to uv.lock and statically linked the CUDA runtime.
+    required = DLLS[1:] if (Path(engine) / "uv.lock").is_file() else DLLS
+    return [dll for dll in required if not any((p / dll).is_file() for p in paths)]

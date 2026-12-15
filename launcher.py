@@ -117,6 +117,81 @@ def profile_settings(settings):
     return profile
 
 
+class HelpSearch(ttk.Frame):
+    """Search the rendered guide and engine documentation in one window."""
+    def __init__(self, dialog, box):
+        super().__init__(dialog, padding=(12, 9))
+        self.box = box
+        self.query = tk.StringVar(self)
+        self.matches = []
+        self.current = 0
+        ttk.Label(self, text="Поиск  (Ctrl+F)").pack(side="left")
+        self.entry = ttk.Entry(self, textvariable=self.query, width=20)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(10, 4))
+        self.counter = ttk.Label(self, width=15, anchor="center")
+        self.counter.pack(side="left")
+        self.previous = ttk.Button(self, text="Назад", width=6, command=lambda: self.move(-1))
+        self.next = ttk.Button(self, text="Далее", width=6, command=lambda: self.move(1))
+        self.clear = ttk.Button(self, text="Очистить", width=9, command=self.reset)
+        for button in (self.previous, self.next, self.clear):
+            button.pack(side="left", padx=(4, 0))
+        box.tag_configure("match", background="#ffedac", foreground=INK)
+        box.tag_configure("current_match", background=ACCENT, foreground="white")
+        box.tag_raise("sel")
+        self.query.trace_add("write", self.search)
+        self.entry.bind("<Return>", lambda event: self.move(1))
+        self.entry.bind("<Shift-Return>", lambda event: self.move(-1))
+        dialog.bind("<Escape>", self.reset)
+        for widget in (dialog, self.entry, box):
+            widget.bind("<Control-KeyPress>", self.shortcut)
+        self.search()
+        self.entry.focus_set()
+
+    def shortcut(self, event):
+        # Windows reports VK_F even when Tk cannot name the key on a Russian layout.
+        if event.keysym.lower() == "f" or (sys.platform == "win32" and event.keycode == 0x46):
+            return self.focus_search()
+
+    def focus_search(self):
+        self.entry.focus_set()
+        self.entry.selection_range(0, "end")
+        return "break"
+
+    def reset(self, event=None):
+        self.query.set("")
+        return self.focus_search()
+
+    def search(self, *_):
+        text = self.query.get()
+        box = self.box
+        box.tag_remove("match", "1.0", "end")
+        box.tag_remove("current_match", "1.0", "end")
+        self.matches = []
+        self.current = 0
+        if text:
+            # Use Tk indices directly, including for flags beginning with "--".
+            starts = box.tk.call(box._w, "search", "-all", "-exact", "-nocase", "--", text, "1.0", "end-1c")
+            self.matches = [(str(i), f"{i}+{len(text)}c") for i in box.tk.splitlist(starts)]
+        for button in (self.previous, self.next):
+            button.configure(state="normal" if len(self.matches) > 1 else "disabled")
+        self.clear.configure(state="normal" if text else "disabled")
+        if self.matches:
+            box.tag_add("match", *(i for pair in self.matches for i in pair))
+            self.move(0)
+        else:
+            self.counter.configure(text="Не найдено" if text else "")
+
+    def move(self, step):
+        if self.matches:
+            self.current = (self.current + step) % len(self.matches)
+            start, end = self.matches[self.current]
+            self.box.tag_remove("current_match", "1.0", "end")
+            self.box.tag_add("current_match", start, end)
+            self.box.see(start)
+            self.counter.configure(text=f"{self.current + 1} из {len(self.matches)}")
+        return "break"
+
+
 class AdaptationHelp(tk.Label):
     """Keep the explanation available even when the checkbox is disabled."""
     def __init__(self, parent):
@@ -580,7 +655,18 @@ class Launcher:
     def show_help(self):
         from tkinter.scrolledtext import ScrolledText
         dialog = tk.Toplevel(self.root)
-        dialog.title("Параметры Basalt")
+        engine = Path(self.engine.get())
+        version = compatibility.folder_version(engine)
+        title = "Параметры Basalt" + (f" {version}" if version != "unknown" else "")
+        guide = ""
+        if version != "unknown":
+            path = lab.ROOT / f"manual-parameters-{version}.txt"
+            if path.is_file():
+                guide = path.read_text(encoding="utf-8-sig")
+                revision = next((line for line in guide.splitlines() if line.startswith("Версия справки ")), "")
+                if revision:
+                    title += " · " + revision
+        dialog.title(title)
         box = ScrolledText(dialog, width=92, height=32, wrap="word", font=("Consolas", 10), padx=12, pady=12)
         box.pack(expand=True, fill="both")
         box.insert("end", "Введите параметры после basalt serve. Модель и конфигурацию подставляет окно.\n"
@@ -590,12 +676,18 @@ class Launcher:
                    "--ple-io direct читает таблицу PLE с SSD, --ple-io ram загружает её целиком в ОЗУ.\n"
                    "Для обычного сервера лимит ответа задаётся клиентом.\n\n"
                    "Пример для двух карт\n--gpu 0,1 --gpu-mode peer --kv int8 --max-context 32768 --vision 1\n\n")
-        directory = Path(self.engine.get()) / "docs/configuration"
+        if guide:
+            box.insert("end", guide + "\n\n")
+        directory = engine / "docs/configuration"
         for name in ("index.md", "sampling.md", "diagnostics.md"):
             path = directory / name
             if path.is_file():
                 box.insert("end", path.read_text(encoding="utf-8", errors="replace") + "\n")
         box.configure(state="disabled")
+        search = HelpSearch(dialog, box)
+        search.pack(fill="x", before=box.frame)
+        dialog.update_idletasks()
+        dialog.minsize(search.winfo_reqwidth(), 240)
 
     def show_benchmark_help(self):
         messagebox.showinfo("LLM Context Benchmark RU", lab.benchmark_help() +

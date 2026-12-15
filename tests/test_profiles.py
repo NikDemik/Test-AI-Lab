@@ -20,9 +20,10 @@ class ConfigurationTests(unittest.TestCase):
                                     (QWEN, "gpu0", "0"), (QWEN, "gpu1", "1"), (QWEN, "peer", "1")]:
             for enabled in ("off", "on"):
                 with self.subTest(model=model, mode=mode, vision=enabled):
-                    cfg = lab.configuration(Path(model), mode, enabled, 32, 8080, version="0.7.3")
-                    self.assertEqual(cfg["models"][0]["vision"], target if enabled == "on" else "off")
-                    self.assertNotIn("resident-budget-gib", cfg["engine"])
+                    for version in ("0.7.3", "0.8.0"):
+                        cfg = lab.configuration(Path(model), mode, enabled, 32, 8080, version=version)
+                        self.assertEqual(cfg["models"][0]["vision"], target if enabled == "on" else "off")
+                        self.assertNotIn("resident-budget-gib", cfg["engine"])
 
     def test_protected_flags(self):
         for flag in ("--api-key", "--api-key-file"):
@@ -201,6 +202,87 @@ class ProfileTests(unittest.TestCase):
             self.assertIsNotNone(app.adapt_help.tip)
             app.adapt_help.event_generate("<Leave>")
             self.assertIsNone(app.adapt_help.tip)
+
+    def test_manual_help_matches_selected_engine(self):
+        from tkinter.scrolledtext import ScrolledText
+        guide = (lab.ROOT / "manual-parameters-0.8.0.txt").read_text(encoding="utf-8")
+        revision = next(line for line in guide.splitlines() if line.startswith("Версия справки "))
+        self.assertRegex(revision, r"^Версия справки \d+\.\d+(?:\.\d+)? · \d{2}\.\d{2}\.\d{4}$")
+        for version in ("0.8.0", "0.7.3"):
+            engine = self.base / ("basalt-v" + version)
+            docs = engine / "docs/configuration"
+            docs.mkdir(parents=True)
+            (docs / "index.md").write_text("Reference " + version)
+            self.app.engine.set(str(engine))
+            self.app.manual.set(True)
+            self.app.switch_editor()
+            before = self.app.options()["flags"]
+            self.app.help_button.invoke()
+            dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)
+                          and w.title().startswith("Параметры Basalt "))
+            suffix = " · " + revision if version == "0.8.0" else ""
+            self.assertEqual(dialog.title(), "Параметры Basalt " + version + suffix)
+            box = next(w for frame in dialog.winfo_children() for w in frame.winfo_children()
+                       if isinstance(w, ScrolledText))
+            content = box.get("1.0", "end")
+            self.assertIn("Reference " + version, content)
+            self.assertEqual(guide in content, version == "0.8.0")
+            self.assertEqual(self.app.options()["flags"], before)
+            dialog.destroy()
+
+    def test_help_search_includes_docs_and_wraps(self):
+        engine = self.base / "basalt-v0.8.0"
+        docs = engine / "docs/configuration"
+        docs.mkdir(parents=True)
+        (docs / "sampling.md").write_text("--KV-POOL [a.b] ПрИмЕрПоИсКа", encoding="utf-8")
+        (docs / "diagnostics.md").write_text("--kv-pool [axb]", encoding="utf-8")
+        self.app.engine.set(str(engine))
+        self.app.show_help()
+        search = next(w for dialog in self.root.winfo_children() if isinstance(dialog, tk.Toplevel)
+                      for w in dialog.winfo_children() if isinstance(w, launcher.HelpSearch))
+        box = search.box
+        original = box.get("1.0", "end")
+        search.entry.insert(0, "--kv-pool")
+        total = original.lower().count("--kv-pool")
+        self.assertGreater(total, 2)
+        self.assertEqual(len(box.tag_ranges("match")), 2 * total)
+        self.assertEqual(search.counter["text"], f"1 из {total}")
+        search.previous.invoke()
+        self.assertEqual(search.counter["text"], f"{total} из {total}")
+        self.assertEqual(box.get(*box.tag_ranges("current_match")), "--kv-pool")
+        search.previous.invoke()
+        self.assertEqual(box.get(*box.tag_ranges("current_match")), "--KV-POOL")
+        search.next.invoke()
+        search.next.invoke()
+        self.assertEqual(search.counter["text"], f"1 из {total}")
+        for term, expected in (("примерпоиска", "ПрИмЕрПоИсКа"), ("[a.b]", "[a.b]")):
+            search.query.set(term)
+            self.assertEqual(box.get(*box.tag_ranges("current_match")), expected)
+            self.assertEqual(search.counter["text"], "1 из 1")
+        search.query.set("нет такого параметра")
+        self.assertEqual(search.counter["text"], "Не найдено")
+        self.assertTrue(search.next.instate(["disabled"]))
+        search.query.set("--gpu")
+        search.clear.invoke()
+        self.assertEqual(search.entry.get(), "")
+        self.assertFalse(box.tag_ranges("match"))
+        self.assertFalse(box.tag_ranges("current_match"))
+        self.assertEqual(box.get("1.0", "end"), original)
+        self.assertEqual(box["state"], "disabled")
+        search.winfo_toplevel().destroy()
+
+    def test_manual_help_reloads_revision_on_open(self):
+        self.app.engine.set(str(self.base / "basalt-v0.8.0"))
+        with patch.object(lab, "ROOT", self.base):
+            path = self.base / "manual-parameters-0.8.0.txt"
+            for revision in ("Версия справки 1.0 · 15.12.2026", "Версия справки 1.1 · 16.12.2026", ""):
+                path.write_text("Ручные параметры\n" + revision, encoding="utf-8-sig")
+                self.app.show_help()
+                dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)
+                              and w.title().startswith("Параметры Basalt "))
+                suffix = " · " + revision if revision else ""
+                self.assertEqual(dialog.title(), "Параметры Basalt 0.8.0" + suffix)
+                dialog.destroy()
 
     def test_invalid_manual_vision_is_flagged(self):
         app = self.app

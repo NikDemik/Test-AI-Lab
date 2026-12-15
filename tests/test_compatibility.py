@@ -52,6 +52,40 @@ class CompatibilityTests(unittest.TestCase):
                         "checkpoint": {"experts": {"format": "nvfp4"}, "dense": {"projections": projection}}})
             self.assertEqual(c.identify(self.path), c.Model(c.FN, quant, True))
 
+    def test_basalt_080_packs_and_kv(self):
+        for family in (c.Q4, c.FN):
+            model = c.Model(family, "NVFP4", True)
+            self.assertFalse(c.check(model, "0.7.3", 2, "split", "q4_0").error)
+            result = c.check(model, "0.8.0", 2, "split", "q4_0")
+            self.assertNotIn("q4_0", result.formats)
+            self.assertIn("nvfp4", result.error)
+            self.assertFalse(c.check(model, "0.8.0", 2, "split", "nvfp4").error)
+        mx = c.Model(c.Q4, "MXFP8", True)
+        self.assertIn("0.8.0", c.check(mx, "0.8.0", 2, "split").error)
+        self.assertFalse(c.check(mx, "0.8.0", 2, "peer", "nvfp4").error)
+        path = self.base / "Qwen4-35B-A3B-MXFP8.basalt"
+        write_pack(path, {"name": "Qwen4-35B-A3B", "checkpoint": {"experts": {"format": "mxfp8"}}})
+        flags = "--gpu 0,1 --gpu-mode peer --kv nvfp4 --vision 1 --resident-budget-gib 10"
+        args = SimpleNamespace(manual=manual_args.parse(flags), version="0.8.0")
+        spec = (path, "peer", "on", 8)
+        self.assertEqual(lab.compatible_specs(args, [spec], self.cards), [spec])
+        self.assertEqual(args.manual.extra, ["--resident-budget-gib", "10"])
+        self.assertNotIn("peer-exclusive", lab.config_for(args, spec, 8080, "0,1").get("engine", {}))
+        write_pack(self.path, {"name": "Qwen4-35B-A3B-STQ", "stq": {"n_layers": 40},
+                               "checkpoint": {"experts": {"format": "nvfp4"}}})
+        stq = c.identify(self.path)
+        self.assertEqual(stq.quant, "STQ")
+        self.assertFalse(c.check(stq, "0.8.0", 1, "gpu0").error)
+        for mode in ("peer", "split"):
+            self.assertTrue(c.check(stq, "0.8.0", 2, mode).error)
+            self.assertTrue(c.check(c.Model(c.DENSE, "", True), "0.8.0", 2, mode, "nvfp4").error)
+            self.assertFalse(c.check(c.Model(c.INK, "", True), "0.8.0", 2, mode, "nvfp4").error)
+        for family, limit in (("DeepSeek", 5), ("Hy4", 4), ("ERNIE", 4)):
+            model = c.Model(family, "", True)
+            self.assertFalse(c.check(model, "0.8.0", limit, "peer", "fp8").error)
+            self.assertTrue(c.check(model, "0.8.0", limit + 1, "peer", "fp8").error)
+            self.assertTrue(c.check(model, "0.8.0", 3, "split", "fp8").error)
+
     def test_unknown_model_and_engine(self):
         self.path.write_bytes(b"bad")
         result = c.check(c.identify(self.path), "0.7.3", 1, "gpu0")

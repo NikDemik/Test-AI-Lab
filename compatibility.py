@@ -9,7 +9,7 @@ import struct
 
 KV_FORMATS = ("int8", "fp16", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8")
 # docs/models/index.md, per-model guides and changelogs of these Windows releases.
-VERSIONS = ("0.6.0", "0.6.2", "0.7.1", "0.7.2", "0.7.3")
+VERSIONS = ("0.6.0", "0.6.2", "0.7.1", "0.7.2", "0.7.3", "0.8.0")
 Q4, FN, DENSE, Q36 = "Qwen4", "Qwen3.8 Flash Next", "Qwen3.8 27B", "Qwen3.6 35B"
 INK = "Inkling 2 Mini"
 GEMMA = "Gemma 4"
@@ -102,6 +102,9 @@ def inspect_pack(path, size, modified_ns):
         checkpoint = meta.get("checkpoint") or {}
         experts = checkpoint.get("experts")
         fmt = experts.get("format", "") if isinstance(experts, dict) else ""
+        # Community STQ packs retain the base checkpoint's NVFP4 description.
+        if family == Q4 and "stq" in meta:
+            fmt = "STQ"
         if family == FN and fmt == "nvfp4":
             projections = (checkpoint.get("dense") or {}).get("projections", "")
             if projections.startswith("Q8_0"):
@@ -162,10 +165,14 @@ def check(model, version, count, mode, kv=None, context=None, extra=(), *, visio
                    FN: ("int8", "fp16", "q4_0", "k8v4")}.get(family, formats)
     elif version == "0.6.2" and family == FN:
         formats = ("int8", "fp16", "q4_0", "k8v4", "k8v5")
+    elif version == "0.8.0" and family in (Q4, FN):
+        formats = tuple(f for f in formats if f != "q4_0")
+        if kv == "q4_0":
+            return Check(formats, error="В Basalt 0.8.0 убран --kv q4_0. Выберите --kv nvfp4.")
 
     if family == GEMMA:
         if version not in VERSIONS:
-            warning = "Версия Basalt не проверена. Показаны настройки Gemma 4 для Basalt 0.7.3."
+            warning = f"Версия Basalt не проверена. Показаны настройки Gemma 4 для Basalt {VERSIONS[-1]}."
         if multiple:
             error = "Gemma 4 не поддерживает Peer и Split. Выберите одну видеокарту."
         elif model.text_only and vision != "off":
@@ -185,10 +192,10 @@ def check(model, version, count, mode, kv=None, context=None, extra=(), *, visio
             elif multiple and version == "0.7.2":
                 error = "Qwen4 MXFP8 в Basalt 0.7.2 работает на одной GPU. Для Peer выберите 0.7.3."
             elif multiple and mode == "split":
-                error = "Qwen4 MXFP8 в Basalt 0.7.3 не поддерживает Split. Выберите Peer или одну GPU."
-        elif quant in ("EXL3", "STQ") and multiple and version == "0.7.3":
+                error = f"Qwen4 MXFP8 в Basalt {version} не поддерживает Split. Выберите Peer или одну GPU."
+        elif quant in ("EXL3", "STQ") and multiple and version in ("0.7.3", "0.8.0"):
             error = f"Qwen4 {quant} работает только на одной GPU."
-        elif quant != "NVFP4":
+        elif quant not in ("NVFP4", "EXL3", "STQ"):
             warning = "Квантизация Qwen4 не подтверждена. Показаны форматы семейства."
     elif family == DENSE:
         if multiple:
@@ -211,6 +218,9 @@ def check(model, version, count, mode, kv=None, context=None, extra=(), *, visio
     if multiple and not error and mode in ("peer", "split"):
         limits = {INK: 2, DENSE: 2 if mode == "peer" or version == "0.6.0" else 8,
                   FN: 4 if mode == "peer" else 8, Q4: 4 if mode == "peer" else 8}
+        if version == "0.8.0":
+            limits.update({"DeepSeek": 5 if mode == "peer" else 2, "Hy4": 4 if mode == "peer" else 2,
+                           "ERNIE": 4 if mode == "peer" else 2})
         limit = limits.get(family)
         if limit and count > limit:
             error = f"{family} · {mode} поддерживает до {limit} GPU."

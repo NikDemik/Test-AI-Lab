@@ -34,7 +34,7 @@ class EngineTests(unittest.TestCase):
 
     def pack(self, prefix="basalt-v0.7.3/", extra=None):
         with zipfile.ZipFile(self.archive, "w") as z:
-            for name in em.REQUIRED:
+            for name in (*em.REQUIRED, "requirements.txt"):
                 data = "example==1.0" if name == "requirements.txt" else ""
                 z.writestr(prefix + name + ("/" if "." not in name else ""), data)
             if extra:
@@ -131,6 +131,53 @@ class EngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             em.pins(self.base)
 
+    def test_locked_release_import_and_repair(self):
+        lock = """[[package]]
+name = "basalt"
+source = { virtual = "." }
+dependencies = [{ name = "numpy" }]
+[package.dev-dependencies]
+test = [{ name = "pytest" }]
+[[package]]
+name = "numpy"
+version = "2.5.3"
+source = { registry = "https://pypi.org/simple" }
+[[package]]
+name = "pytest"
+version = "9.1.1"
+source = { registry = "https://pypi.org/simple" }
+"""
+        with zipfile.ZipFile(self.archive, "w") as z:
+            for name in em.REQUIRED:
+                z.writestr(name if "." in name else name + "/", "")
+            z.writestr("pyproject.toml", '[project]\nname = "basalt"')
+            z.writestr("uv.lock", lock)
+        data = self.archive.read_bytes()
+        item = em.Release("0.8.0", len(data), hashlib.sha256(data).hexdigest())
+        with patch.object(em, "run", return_value="v0.8.0") as run, \
+                patch.object(em, "missing_dlls", side_effect=[["cublas64_13.dll"], []]), \
+                patch.object(em, "missing_packages", return_value=[]):
+            path = em.install(item, self.folder, self.cancel, self.report, self.archive)
+            commands = [c.args[0] for c in run.call_args_list]
+            self.assertIn("numpy==2.5.3", commands[1])
+            self.assertIn("nvidia-cublas>=13,<14", commands[2])
+            self.assertNotIn("nvidia-cuda-runtime>=13,<14", commands[2])
+        self.assertEqual(em.pins(path), {"numpy": "2.5.3"})
+        with patch.dict(os.environ, PATH=""):
+            self.assertEqual(engine_env.missing_dlls(path), ["cublas64_13.dll", "cublasLt64_13.dll"])
+        with patch.object(em, "hardware", return_value=[]):
+            self.assertIn((False, "Нужны numpy==2.5.3"), em.inspect(path))
+        with patch.object(em, "run") as run:
+            for invalid in ("", lock.replace("2.5.3", "2.5.3 --pre"), lock.replace("numpy", "--index-url")):
+                (path/"uv.lock").write_text(invalid)
+                with self.assertRaises(ValueError):
+                    em.setup(path, self.cancel, self.report)
+            (path/"uv.lock").unlink()
+            self.assertIn("uv.lock", em.missing_files(path))
+            with self.assertRaises(ValueError):
+                em.setup(path, self.cancel, self.report)
+            run.assert_not_called()
+
     def test_local_dll_path_for_version_and_server(self):
         dlls = self.base/".venv/Lib/site-packages/nvidia/cu13/bin/x64"
         dlls.mkdir(parents=True)
@@ -160,6 +207,8 @@ class EngineTests(unittest.TestCase):
         app.activate_engine(old)
         app.profiles["saved"] = {"engine":str(old)}
         dialog = EngineDialog(app, True)
+        self.assertEqual(dialog.release.get(), "0.8.0")
+        self.assertIn("0.7.3", dialog.items)
 
         def wait():
             deadline = time.monotonic()+3

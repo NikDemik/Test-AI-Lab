@@ -37,7 +37,7 @@ class EngineDialog:
         self.cancel = threading.Event()
         self.busy = False
         self.closing = False
-        self.items = {em.KNOWN_RELEASE.version: em.KNOWN_RELEASE}
+        self.items = {r.version: r for r in em.KNOWN_RELEASES}
         self.buttons = []
         self.child = None
         w = self.window = tk.Toplevel(app.root)
@@ -73,7 +73,7 @@ class EngineDialog:
         self.release.current(0)
         self.button(row, "Проверить обновления", self.fetch)
         self.button(row, "Описание ↗", self.notes)
-        self.update = ttk.Label(self.online, text="Встроенная версия 0.7.3 · проверьте обновления для полного списка.",
+        self.update = ttk.Label(self.online, text="Доступны " + ", ".join(self.items) + " · проверьте обновления для полного списка.",
                                 style="Bold.TLabel")
         self.update.pack(anchor="w", pady=5)
         self.hint(self.online, "Папка для установки версий")

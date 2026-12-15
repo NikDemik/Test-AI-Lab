@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from urllib import request
 from urllib.parse import urlsplit
 import zipfile
@@ -29,7 +30,7 @@ ROOT = Path(__file__).resolve().parent
 REPO = "https://github.com/jesdga95/basalt"
 API = "https://api.github.com/repos/jesdga95/basalt/releases?per_page=100"
 MARK = ".test-ai-lab.json"
-REQUIRED = ("bin/basalt.exe", "requirements.txt", "serve", "tools", "data", "docs")
+REQUIRED = ("bin/basalt.exe", "serve", "tools", "data", "docs")
 MIB = 1024**2
 VERSION = r"\d{1,5}\.\d{1,5}\.\d{1,5}"
 
@@ -91,7 +92,17 @@ def releases():
 
 
 # Official GitHub asset metadata for manual ZIP import if the API is unreachable.
-KNOWN_RELEASE = Release("0.7.3", 81687865, "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb")
+KNOWN_RELEASES = (
+    Release("0.8.0", 91517185, "2fdcc6b2a0644152b075539fbabb11671398afb20a45163283024eed8b5a26bd"),
+    Release("0.7.3", 81687865, "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb"),
+)
+
+
+def missing_files(engine):
+    files = [p for p in REQUIRED if not (engine / p).exists()]
+    if not (engine / "requirements.txt").is_file() or (engine / "uv.lock").is_file():
+        files.extend(p for p in ("pyproject.toml", "uv.lock") if not (engine / p).is_file())
+    return files
 
 
 def download(item, path, cancel, report, local=None):
@@ -150,14 +161,38 @@ def unpack(archive, target, cancel):
                     check(cancel)
                     out.write(data)
     roots = [p for p in (target, *target.iterdir()) if (p / "bin/basalt.exe").is_file()]
-    if len(roots) != 1 or any(not (roots[0] / p).exists() for p in REQUIRED):
+    if len(roots) != 1 or missing_files(roots[0]):
         raise ValueError("Неполный архив Basalt.")
     if (roots[0] / ".venv").exists() or (roots[0] / MARK).exists():
         raise ValueError("Постороннее окружение в архиве.")
     return roots[0]
 
 
+def locked_pins(engine):
+    # Match Basalt doctor. Only the virtual project's runtime dependencies belong in .venv.
+    with (engine / "uv.lock").open("rb") as stream:
+        lock = tomllib.load(stream)
+    try:
+        packages = lock["package"]
+        project, = [p for p in packages if p["source"].get("virtual") == "."]
+        result = {}
+        for dep in project["dependencies"]:
+            name = dep["name"]
+            version, = [p["version"] for p in packages if p["name"] == name]
+            if not (re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", name)
+                    and re.fullmatch(r"[0-9][a-zA-Z0-9.+_-]*", version)):
+                raise ValueError
+            result[name.lower().replace("_", "-")] = version
+        if not result:
+            raise ValueError
+        return result
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Не удалось определить версии зависимостей Basalt в uv.lock.") from exc
+
+
 def pins(engine):
+    if (engine / "uv.lock").is_file():
+        return locked_pins(engine)
     result = {}
     for line in (engine / "requirements.txt").read_text(encoding="utf-8-sig").splitlines():
         line = line.partition("#")[0].strip()
@@ -215,11 +250,11 @@ def inspect(engine):
     info = hardware()
     missing = missing_dlls(engine)
     info.append((not missing, "CUDA 13 и cuBLAS" if not missing else "Нет " + ", ".join(missing)))
-    files = [p for p in REQUIRED if not (engine / p).exists()]
+    files = missing_files(engine)
     info.append((not files, "Файлы Basalt" if not files else "Нужна установка Basalt · нет " + ", ".join(files)))
     python = engine / ".venv/Scripts/python.exe"
     info.append((python.is_file(), "Отдельное окружение .venv"))
-    if (engine / "requirements.txt").is_file():
+    if not files:
         packages = missing_packages(engine)
         info.append((not packages, "Зависимости Python" if not packages else "Нужны " + ", ".join(packages)))
     return info
@@ -272,7 +307,7 @@ def run(cmd, engine, cancel, report, timeout=1200):
 
 
 def setup(engine, cancel, report, expected=None):
-    if any(not (engine / p).exists() for p in REQUIRED):
+    if missing_files(engine):
         raise ValueError("Выберите полную распакованную сборку Basalt.")
     packages = pins(engine)
     venv = engine / ".venv"
@@ -286,9 +321,13 @@ def setup(engine, cancel, report, expected=None):
     install = [*pip, "install", "--only-binary=:all:", "--index-url", "https://pypi.org/simple"]
     report("Установка зависимостей Basalt", 65)
     run([*install, *[f"{k}=={v}" for k, v in packages.items()]], engine, cancel, report)
-    if missing_dlls(engine):
+    dlls = missing_dlls(engine)
+    if dlls:
         report("Установка локальных библиотек NVIDIA", 78)
-        run([*install, "nvidia-cuda-runtime>=13,<14", "nvidia-cublas>=13,<14"], engine, cancel, report)
+        libs = ["nvidia-cublas>=13,<14"]
+        if "cudart64_13.dll" in dlls:
+            libs.append("nvidia-cuda-runtime>=13,<14")
+        run([*install, *libs], engine, cancel, report)
     report("Проверка компонентов", 94)
     run([*pip, "check"], engine, cancel, report)
     missing = missing_dlls(engine) + missing_packages(engine)

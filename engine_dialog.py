@@ -1,10 +1,12 @@
 """First-run wizard and engine maintenance. Only the Tk thread changes UI state."""
 import os
+import platform_tools as native
 from pathlib import Path
 import queue
 import subprocess
 import threading
 import tkinter as tk
+from ui import FONT, MONO, SIZE
 from tkinter import ttk, filedialog, messagebox
 from tkinter.scrolledtext import ScrolledText
 import webbrowser
@@ -24,7 +26,7 @@ def verify_driver(path):
               "'(^|, )CN=NVIDIA Corporation(,|$)') {exit 1}")
     result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
                             env=dict(os.environ, LAB_DRIVER_FILE=str(path)), timeout=60,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+                            creationflags=native.NO_WINDOW)
     if result.returncode:
         raise ValueError("Windows не подтвердила подпись NVIDIA Corporation.")
     return path
@@ -51,7 +53,7 @@ class EngineDialog:
         header = ttk.Frame(box)
         header.pack(fill="x", pady=(0, 10))
         ttk.Label(header, text="Первая настройка" if wizard else "Управление Basalt",
-                  font=("Segoe UI Semibold", 16)).pack(side="left")
+                  font=(FONT, 16, "bold")).pack(side="left")
         self.current = ttk.Label(header, style="Bold.TLabel", foreground="#086454")
         self.current.pack(side="right")
         self.tabs = ttk.Notebook(box)
@@ -63,10 +65,11 @@ class EngineDialog:
         row = self.row(self.pc)
         self.button(row, "Повторить", self.inspect)
         self.button(row, "Драйвер NVIDIA ↗", lambda: webbrowser.open("https://www.nvidia.com/Download/index.aspx"))
-        self.button(row, "Установить драйвер…", self.driver)
+        if native.WINDOWS:
+            self.button(row, "Установить драйвер…", self.driver)
         self.button(row, "Далее →", self.fetch, True)
 
-        self.hint(self.online, "Стабильные выпуски Windows x64  ·  github.com/jesdga95/basalt")
+        self.hint(self.online, f"Стабильные выпуски {native.SYSTEM}  ·  github.com/jesdga95/basalt")
         row = self.row(self.online)
         self.release = self.combo(row, 14)
         self.release.configure(values=tuple(self.items))
@@ -85,7 +88,7 @@ class EngineDialog:
                   "Недостающие CUDA 13 и cuBLAS установятся локально из PyPI. Драйвер устанавливается отдельно.")
         row = self.row(self.online)
         self.button(row, "Скачать и установить", self.install, True)
-        self.button(row, "Из ZIP этой версии…", lambda: self.install(True))
+        self.button(row, "Из архива этой версии…", lambda: self.install(True))
 
         self.hint(self.local, "Выберите установленный движок для проверки, восстановления или возврата к прежней версии.")
         row = self.row(self.local)
@@ -116,7 +119,7 @@ class EngineDialog:
         self.state = ttk.Label(box, style="Bold.TLabel", wraplength=570)
         self.state.pack(anchor="w")
         self.log = ScrolledText(box, width=74, height=5, background="#14262e", foreground="#e0efed",
-                                relief="flat", font=("Consolas", 9), state="disabled", wrap="word")
+                                relief="flat", font=(MONO, SIZE-1), state="disabled", wrap="word")
         self.log.pack(fill="both", pady=8)
         footer = self.row(box)
         self.button(footer, "Сохранить журнал…", self.save_log)
@@ -167,11 +170,11 @@ class EngineDialog:
 
     def refresh(self, selected):
         active = self.app.engine.get()
-        version = compatibility.folder_version(active) if (Path(active)/"bin/basalt.exe").is_file() else "не выбран"
+        version = compatibility.folder_version(active) if (Path(active)/native.BINARY).is_file() else "не выбран"
         self.current.configure(text=f"Активный движок · {version}")
         paths = list(self.app.engine_paths())
         for path in (selected, active):
-            if path and (Path(path)/"bin/basalt.exe").is_file() and str(path) not in paths:
+            if path and (Path(path)/native.BINARY).is_file() and str(path) not in paths:
                 paths.insert(0, str(path))
         self.paths.configure(values=paths)
         self.paths.set(str(selected) if str(selected) in paths else next(iter(paths), ""))
@@ -261,11 +264,11 @@ class EngineDialog:
         self.release.current(0)
         latest = items[0].version
         active = Path(self.app.engine.get())
-        version = compatibility.folder_version(active) if (active / "bin/basalt.exe").is_file() else "unknown"
+        version = compatibility.folder_version(active) if (active / native.BINARY).is_file() else "unknown"
         label = "Доступна версия" if version == "unknown" else (
             "Есть обновление" if em.version_key(latest) > em.version_key(version) else "Обновление не требуется")
         self.update.configure(text=f"{label} · последний выпуск {latest}")
-        self.write(f"Найдено версий Windows x64 с SHA-256 · {len(items)}")
+        self.write(f"Найдено версий {native.SYSTEM} с SHA-256 · {len(items)}")
 
     def notes(self):
         version = self.release.get()
@@ -277,10 +280,10 @@ class EngineDialog:
             self.parent.set(str(Path(path)))
 
     def browse(self):
-        path = filedialog.askdirectory(parent=self.window, title="Папка с bin\\basalt.exe")
+        path = filedialog.askdirectory(parent=self.window, title=f"Папка с {native.BINARY}")
         if path:
-            if not (Path(path) / "bin/basalt.exe").is_file():
-                self.write("Нет bin\\basalt.exe в выбранной папке.", True)
+            if not (Path(path) / native.BINARY).is_file():
+                self.write(f"Нет {native.BINARY} в выбранной папке.", True)
                 return
             self.refresh(Path(path))
             self.inspect()
@@ -299,7 +302,7 @@ class EngineDialog:
             return
         local = None
         if from_file:
-            name = filedialog.askopenfilename(parent=self.window, filetypes=[("Архив Basalt", "*.zip")])
+            name = filedialog.askopenfilename(parent=self.window, filetypes=[("Архив Basalt", "*" + native.ARCHIVE)])
             if not name:
                 return
             local = Path(name)
@@ -330,7 +333,7 @@ class EngineDialog:
     def repair(self):
         path = self.selected()
         if not path or not messagebox.askyesno("Компоненты Basalt",
-                f"Доверяете сборке в {path}?\n\nПрограмма запустит Python и basalt.exe --version, "
+                f"Доверяете сборке в {path}?\n\nПрограмма запустит Python и {native.BINARY} --version, "
                 "установит зависимости из PyPI в .venv и при необходимости добавит CUDA 13 и cuBLAS.",
                 parent=self.window):
             return
@@ -344,14 +347,14 @@ class EngineDialog:
     def installed(self, path):
         self.refresh(path)
         self.tabs.select(self.local)
-        if not (Path(self.app.engine.get()) / "bin/basalt.exe").is_file():
+        if not (Path(self.app.engine.get()) / native.BINARY).is_file():
             self.use()
         else:
             self.write("Установка завершена. Для переключения нажмите «Использовать».")
 
     def use(self):
         path = self.selected()
-        if not path or not (path / "bin/basalt.exe").is_file():
+        if not path or not (path / native.BINARY).is_file():
             return
         try:
             self.app.activate_engine(path)
@@ -417,7 +420,7 @@ class EngineDialog:
             self.refresh(self.app.engine.get())
 
     def finish(self):
-        if not (Path(self.app.engine.get()) / "bin/basalt.exe").is_file():
+        if not (Path(self.app.engine.get()) / native.BINARY).is_file():
             self.tabs.select(self.online)
             self.write("Установите движок или выберите существующий на вкладке «Версии».", True)
         elif not self.app.current_key:

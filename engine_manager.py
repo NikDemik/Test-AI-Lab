@@ -1,20 +1,21 @@
-"""Install official Windows x64 releases side by side, without starting inference."""
+"""Install official x64 releases side by side, without starting inference."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import http.client
 from importlib.metadata import distributions
 import json
-import msvcrt
 import operator
 import os
-from pathlib import Path, PureWindowsPath
+import platform_tools as native
+from pathlib import Path
 import platform
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -24,13 +25,13 @@ from urllib.parse import urlsplit
 import zipfile
 
 from downloads import check, Cancelled
-from engine_env import engine_env, missing_dlls
+from engine_env import engine_env, missing_dlls, site_packages
 
 ROOT = Path(__file__).resolve().parent
 REPO = "https://github.com/jesdga95/basalt"
 API = "https://api.github.com/repos/jesdga95/basalt/releases?per_page=100"
 MARK = ".test-ai-lab.json"
-REQUIRED = ("bin/basalt.exe", "serve", "tools", "data", "docs")
+REQUIRED = (native.BINARY, "serve", "tools", "data", "docs")
 MIB = 1024**2
 VERSION = r"\d{1,5}\.\d{1,5}\.\d{1,5}"
 
@@ -51,7 +52,7 @@ class Release:
 
     @property
     def url(self):
-        return f"{REPO}/releases/download/v{self.version}/{self.name}-windows-x64.zip"
+        return f"{REPO}/releases/download/v{self.version}/{self.name}-{native.ASSET}"
 
 
 def catalog(rows):
@@ -68,7 +69,7 @@ def catalog(rows):
             if asset.get("browser_download_url") == item.url and 0 < item.size <= 2048*MIB:
                 releases[item.version] = item
     if not releases:
-        raise ValueError("Нет стабильных архивов Windows x64 с SHA-256.")
+        raise ValueError(f"Нет стабильных архивов {native.SYSTEM} с SHA-256.")
     return sorted(releases.values(), key=lambda r: version_key(r.version), reverse=True)
 
 
@@ -91,8 +92,14 @@ def releases():
         return catalog(json.loads(response.read(16*MIB)))
 
 
-# Official GitHub asset metadata for manual ZIP import if the API is unreachable.
+# Official GitHub asset metadata for manual import if the API is unreachable.
 KNOWN_RELEASES = (
+    Release("0.11.0", 111094181, "393250d0c20e77e64867fb1edc11b9703d5d31d4ea129343b500070515854fdc"),
+    Release("0.10.0", 102612356, "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392"),
+    Release("0.8.0", 95759592, "f398fc998b1d54136c400684607c6e0ee2bb2c4169f179c700976c7da0da85bd"),
+    Release("0.7.3", 84640150, "800395a6520157e02096d9397548e8da0f492077e13b4c8fbc409659132852a3"),
+) if not native.WINDOWS else (
+    Release("0.11.0", 106434979, "9858b53058cb57808cb44b49049cc90360767dee3efe430eceeefa06fdb1db65"),
     Release("0.10.0", 98286673, "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6"),
     Release("0.8.0", 91517185, "2fdcc6b2a0644152b075539fbabb11671398afb20a45163283024eed8b5a26bd"),
     Release("0.7.3", 81687865, "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb"),
@@ -135,7 +142,7 @@ def copy_checked(item, path, cancel, report, local):
         raise ValueError("Размер или SHA-256 архива не совпадает. Установка отменена.")
 
 
-def unpack(archive, target, cancel):
+def unpack_zip(archive, target, cancel):
     with zipfile.ZipFile(archive) as z:
         entries = z.infolist()
         size = sum(e.file_size for e in entries)
@@ -147,7 +154,7 @@ def unpack(archive, target, cancel):
             parts = name.rstrip("/").split("/")
             if ("\\" in name or ":" in name or "\x00" in name or stat.S_ISLNK(entry.external_attr >> 16)
                     or any(not p or p.endswith((" ", ".")) or
-                           (os.path.isreserved(p) if hasattr(os.path, "isreserved") else PureWindowsPath(p).is_reserved())
+                           (os.path.isreserved(p) if hasattr(os.path, "isreserved") else re.fullmatch(r"(?i)(aux|prn|con|nul|com[1-9]|lpt[1-9])", p.split(".")[0]))
                            for p in parts)):
                 raise ValueError("Недопустимый путь в архиве.")
             path = target.joinpath(*parts)
@@ -161,7 +168,40 @@ def unpack(archive, target, cancel):
                 while data := src.read(MIB):
                     check(cancel)
                     out.write(data)
-    roots = [p for p in (target, *target.iterdir()) if (p / "bin/basalt.exe").is_file()]
+
+
+def unpack_tar(archive, target, cancel):
+    limit = min(4096*MIB, shutil.disk_usage(target).free)
+    with tarfile.open(archive, "r|gz") as tar:
+        for index, entry in enumerate(tar):
+            check(cancel)
+            limit -= entry.size
+            if index >= 50000 or limit < 0:
+                raise ValueError("Слишком большой архив или недостаточно места.")
+            name = Path(entry.name)
+            path = target / name
+            if (not (entry.isdir() or entry.isreg()) or entry.size < 0 or name.is_absolute()
+                    or ".." in name.parts or "\\" in entry.name or ":" in entry.name
+                    or not path.resolve().is_relative_to(target.resolve())):
+                raise ValueError("Недопустимый путь или ссылка в архиве.")
+            if entry.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(entry) as src, path.open("xb") as out:
+                while data := src.read(MIB):
+                    check(cancel)
+                    out.write(data)
+            if entry.mode & 0o111 or path.parent.name == "bin":
+                path.chmod(0o755)
+
+
+def unpack(archive, target, cancel):
+    if zipfile.is_zipfile(archive):
+        unpack_zip(archive, target, cancel)
+    else:
+        unpack_tar(archive, target, cancel)
+    roots = [p for p in (target, *target.iterdir()) if (p / native.BINARY).is_file()]
     if len(roots) != 1 or missing_files(roots[0]):
         raise ValueError("Неполный архив Basalt.")
     if (roots[0] / ".venv").exists() or (roots[0] / MARK).exists():
@@ -220,28 +260,37 @@ def pins(engine):
 
 
 def missing_packages(engine):
-    site = engine / ".venv/Lib/site-packages"
+    site = site_packages(engine / ".venv")
     installed = {d.name.lower().replace("_", "-"): d.version for d in distributions(path=[str(site)]) if d.name}
     return [f"{k}=={v}" for k, v in pins(engine).items() if installed.get(k) != v]
 
 
 def hardware():
     info = []
-    ok = (sys.getwindowsversion().build >= 18362 and platform.machine().lower() in ("amd64", "x86_64")
-          and sys.maxsize > 2**32 and sys.version_info >= (3, 12))
-    info.append((ok, f"Windows {platform.machine()} · Python {platform.python_version()}"))
+    ok = (platform.machine().lower() in ("amd64", "x86_64") and sys.maxsize > 2**32
+          and (3, 12) <= sys.version_info[:2] <= (3, 14))
+    if native.WINDOWS:
+        ok = ok and sys.getwindowsversion().build >= 18362
+    info.append((ok, f"{platform.system()} {platform.machine()} · Python {platform.python_version()}"))
+    if not native.WINDOWS:
+        libc, version = platform.libc_ver()
+        info.append((libc == "glibc" and tuple(map(int, version.split(".")[:2])) >= (2, 38),
+                     f"{libc} {version} · для готовой сборки нужна glibc 2.38+"))
+        info.append(("avx2" in Path("/proc/cpuinfo").read_text().split(), "Процессор с AVX2"))
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         info.append((False, "Уберите CUDA_VISIBLE_DEVICES и перезапустите приложение."))
     try:
         data = subprocess.check_output(["nvidia-smi", "--query-gpu=name,compute_cap,driver_version",
                                         "--format=csv,noheader"], text=True, timeout=12,
-                                       stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
+                                       stderr=subprocess.STDOUT, creationflags=native.NO_WINDOW)
         cards = [line.split(", ") for line in data.strip().splitlines()[:2]]
         compatible = any(cc == "12.0" for _, cc, _ in cards)
         info.append((compatible, "GPU · " + " / ".join(f"{n} (sm_{cc.replace('.', '')})" for n, cc, _ in cards)
                      + ("" if compatible else " · требуется Blackwell sm_120")))
         driver = cards[0][2]
-        info.append((int(driver.split(".")[0]) >= 580, f"Драйвер NVIDIA {driver} · требуется R580+"))
+        minimum = (580,) if native.WINDOWS else (580, 95, 5)
+        info.append((tuple(map(int, driver.split("."))) >= minimum,
+                     f"Драйвер NVIDIA {driver} · требуется " + ("R580+" if native.WINDOWS else "580.95.05+")))
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         info.append((False, "Не удалось проверить GPU и драйвер через nvidia-smi."))
     return info
@@ -253,9 +302,11 @@ def inspect(engine):
     info.append((not missing, "CUDA 13 и cuBLAS" if not missing else "Нет " + ", ".join(missing)))
     files = missing_files(engine)
     info.append((not files, "Файлы Basalt" if not files else "Нужна установка Basalt · нет " + ", ".join(files)))
-    python = engine / ".venv/Scripts/python.exe"
+    python = engine / ".venv" / native.ENV_PYTHON
     info.append((python.is_file(), "Отдельное окружение .venv"))
     if not files:
+        if not native.WINDOWS and not os.access(engine / native.BINARY, os.X_OK):
+            info.append((False, "Нет права запуска bin/basalt. Проверьте права и параметр noexec."))
         packages = missing_packages(engine)
         info.append((not packages, "Зависимости Python" if not packages else "Нужны " + ", ".join(packages)))
     return info
@@ -263,22 +314,10 @@ def inspect(engine):
 
 def run(cmd, engine, cancel, report, timeout=1200):
     """Stream output and kill only this command's job, including any pip children."""
-    from basalt_host import create_job, stop_job
+    from basalt_host import isolated_process
     check(cancel)
-    kernel, job = create_job()
-    proc = None
     lines = []
-    try:
-        wrapper = "import subprocess,sys;sys.exit(subprocess.call(sys.argv[1:]) if sys.stdin.buffer.read(1) else 1)"
-        python = Path(sys.executable).with_name("python.exe")
-        proc = subprocess.Popen([python, "-I", "-c", wrapper, *cmd], cwd=engine, env=engine_env(engine),
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                creationflags=subprocess.CREATE_NO_WINDOW)
-        if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
-            raise OSError("Не удалось изолировать процесс установки.")
-        proc.stdin.write(b"1")
-        proc.stdin.close()
-
+    with isolated_process(cmd, engine, engine_env(engine), subprocess.PIPE, installer=True) as proc:
         def read():
             for data in proc.stdout:
                 line = data.decode("utf-8", "replace").strip()
@@ -298,13 +337,6 @@ def run(cmd, engine, cancel, report, timeout=1200):
         if proc.returncode:
             raise RuntimeError(f"Ошибка {proc.returncode} · " + (lines[-1] if lines else str(cmd[0])))
         return "\n".join(lines)
-    finally:
-        if proc:
-            proc.stdin.close()
-        stop_job(kernel, job)
-        if proc:
-            proc.wait(timeout=10)
-            proc.stdout.close()
 
 
 def setup(engine, cancel, report, expected=None):
@@ -314,10 +346,10 @@ def setup(engine, cancel, report, expected=None):
     venv = engine / ".venv"
     if venv.is_symlink() or venv.is_junction():
         raise ValueError("Окружение не должно быть ссылкой.")
-    python = venv / "Scripts/python.exe"
-    if not python.is_file() or not (venv / "Lib/site-packages/pip/__main__.py").is_file():
+    python = venv / native.ENV_PYTHON
+    if not python.is_file() or not (site_packages(venv) / "pip/__main__.py").is_file():
         report("Создание окружения Python", 53)
-        run([Path(sys.executable).with_name("python.exe"), "-I", "-m", "venv", venv], engine, cancel, report)
+        run([native.PYTHON, "-I", "-m", "venv", venv], engine, cancel, report)
     pip = [python, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input"]
     install = [*pip, "install", "--only-binary=:all:", "--index-url", "https://pypi.org/simple"]
     report("Установка зависимостей Basalt", 65)
@@ -326,7 +358,7 @@ def setup(engine, cancel, report, expected=None):
     if dlls:
         report("Установка локальных библиотек NVIDIA", 78)
         libs = ["nvidia-cublas>=13,<14"]
-        if "cudart64_13.dll" in dlls:
+        if "cudart64_13.dll" in dlls or "libcudart.so.13" in dlls:
             libs.append("nvidia-cuda-runtime>=13,<14")
         run([*install, *libs], engine, cancel, report)
     report("Проверка компонентов", 94)
@@ -334,7 +366,7 @@ def setup(engine, cancel, report, expected=None):
     missing = missing_dlls(engine) + missing_packages(engine)
     if missing:
         raise RuntimeError("Не найдены " + ", ".join(missing))
-    output = run([engine / "bin/basalt.exe", "--version"], engine, cancel, report, 20)
+    output = run([engine / native.BINARY, "--version"], engine, cancel, report, 20)
     if expected and not re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", output):
         raise RuntimeError("Версия программы не совпала с релизом.")
     report("Компоненты проверены", 100)
@@ -344,9 +376,8 @@ def setup(engine, cancel, report, expected=None):
 @contextmanager
 def exclusive():
     with (ROOT / ".lab.lock").open("a+b") as lock:
-        lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            native.lock_file(lock)
         except OSError as exc:
             raise RuntimeError("Идёт запуск или установка. Повторите после завершения.") from exc
         yield
@@ -363,7 +394,7 @@ def install(item, parent, cancel, report, local=None):
     if shutil.disk_usage(parent).free < item.size + 1024*MIB:
         raise OSError("Недостаточно места для архива и окружения.")
     with tempfile.TemporaryDirectory(dir=parent, prefix=".basalt-") as work:
-        archive = Path(work) / "release.zip"
+        archive = Path(work) / ("release" + native.ARCHIVE)
         download(item, archive, cancel, report, local)
         report("SHA-256 совпадает · распаковка", 45)
         extracted = Path(work) / "files"
@@ -396,6 +427,11 @@ def remove(engine, protected):
     if any(engine.rglob("*.basalt")):
         raise ValueError("Сначала перенесите модели из папки движка.")
     # Recycle the directory so locally added files can be recovered.
+    if not native.WINDOWS:
+        result = subprocess.run(["gio", "trash", str(engine.resolve())], capture_output=True, text=True)
+        if result.returncode:
+            raise OSError(result.stderr.strip() or "Не удалось переместить папку в корзину.")
+        return
     import ctypes as ct
     from ctypes import wintypes as wt
 

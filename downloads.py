@@ -1,7 +1,7 @@
-"""Download public Basalt packs from a pinned Hugging Face revision on Windows."""
+"""Download public Basalt packs from a pinned Hugging Face revision."""
 import hashlib
-import msvcrt
 import os
+import platform_tools as native
 from pathlib import Path
 import shutil
 import http.client
@@ -222,23 +222,23 @@ def acquire(pack, folder, cancel, progress):
     part = pack.partial(folder)
     if part.is_symlink() or (part.exists() and (not part.is_file() or part.stat().st_nlink > 1)):
         raise ValueError("Вместо временного файла найдена ссылка или папка.")
-    # Lock only this download. Windows releases the lock even after a crash.
+    # Lock only this download. The OS releases the lock even after a crash.
     lock_path = part.with_suffix(".lock")
     with lock_path.open("a+b") as lock:
-        lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            native.lock_file(lock)
         except OSError as exc:
             raise RuntimeError("Эта модель уже загружается в другом окне.") from exc
         try:
             return acquire_locked(pack, folder, part, cancel, progress)
         finally:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            lock.close()
-            try:
-                lock_path.unlink()
-            except OSError:
-                pass
+            # POSIX locks belong to inodes. All waiters must use the same file.
+            if native.WINDOWS:
+                lock.close()
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
 
 
 def acquire_locked(pack, folder, part, cancel, progress):
@@ -259,10 +259,9 @@ def acquire_locked(pack, folder, part, cancel, progress):
         raise RuntimeError("Файл получен не полностью. Нажмите «Скачать» для продолжения.")
     if not verify(part, pack, cancel, progress):
         bad = unused(part.with_suffix(".bad"))
-        part.rename(bad)
+        native.publish(part, bad)
         raise RuntimeError(f"Ошибка SHA-256. Повреждённая копия сохранена как {bad.name}.")
     check(cancel)
     dest = unused(folder / pack.name)
-    # On Windows rename fails if another process created dest in the meantime.
-    part.rename(dest)
+    native.publish(part, dest)
     return dest, False

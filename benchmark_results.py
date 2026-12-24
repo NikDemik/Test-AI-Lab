@@ -1,6 +1,7 @@
 """Read a completed benchmark's overall_summary.json and show its individual cases."""
 import json
 import tkinter as tk
+from ui import FONT, SIZE
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -85,7 +86,7 @@ class BenchmarkResults(tk.Toplevel):
             ttk.Label(header, text="Контекст").pack(side="right", padx=8)
         else:
             ttk.Label(header, text=f"Контекст  {names[0]}", style="Bold.TLabel").pack(side="right")
-        ttk.Label(header, text=model, font=("Segoe UI Semibold", 14)).pack(side="left")
+        ttk.Label(header, text=model, font=(FONT, 14, "bold")).pack(side="left")
         meta = [f"Basalt {engine['version']}" if engine.get("version") else "", engine.get("quant"),
                 f"KV {engine['kv']}" if engine.get("kv") else "", report.get("finished_at")]
         ttk.Label(body, text="  ·  ".join(str(s) for s in meta if s), style="Hint.TLabel").pack(anchor="w")
@@ -102,7 +103,7 @@ class BenchmarkResults(tk.Toplevel):
         ttk.Label(footer, text="Выберите задание для сравнения ответов", style="Hint.TLabel").pack(side="left")
         ttk.Button(footer, text="Закрыть", command=self.destroy).pack(side="right")
         self.detail = ScrolledText(body, wrap="word", height=5, width=1, padx=10, pady=6,
-                                   font=("Segoe UI", 10), relief="flat", bg="#f2f6f7", fg="#172b34",
+                                   font=(FONT, SIZE), relief="flat", bg="#f2f6f7", fg="#172b34",
                                    state="disabled")
         self.detail.pack(side="bottom", fill="x", pady=(10, 0))
         panel = ttk.Frame(body)

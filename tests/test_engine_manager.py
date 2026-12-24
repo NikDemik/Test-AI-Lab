@@ -8,6 +8,7 @@ import threading
 import time
 import tkinter as tk
 import unittest
+import platform_tools as native
 from unittest.mock import patch, Mock
 import zipfile
 
@@ -36,7 +37,7 @@ class EngineTests(unittest.TestCase):
         with zipfile.ZipFile(self.archive, "w") as z:
             for name in (*em.REQUIRED, "requirements.txt"):
                 data = "example==1.0" if name == "requirements.txt" else ""
-                z.writestr(prefix + name + ("/" if "." not in name else ""), data)
+                z.writestr(prefix + name + ("/" if name in em.REQUIRED[1:] else ""), data)
             if extra:
                 z.writestr(extra, "bad")
         data = self.archive.read_bytes()
@@ -115,10 +116,10 @@ class EngineTests(unittest.TestCase):
                     patch.object(em, "missing_packages", return_value=[]):
                 em.setup(path, self.cancel, self.report, "0.7.3")
                 commands = [c.args[0] for c in run.call_args_list]
-                self.assertEqual(commands[1][0], path / ".venv/Scripts/python.exe")
+                self.assertEqual(commands[1][0], path / ".venv" / native.ENV_PYTHON)
                 self.assertIn("example==1.0", commands[1])
                 self.assertEqual(any("nvidia-cublas>=13,<14" in c for c in commands), bool(missing))
-                self.assertEqual(commands[-1], [path/"bin/basalt.exe", "--version"])
+                self.assertEqual(commands[-1], [path/native.BINARY, "--version"])
                 self.assertFalse(any("serve" in c for c in commands))
 
     def test_legacy_numpy_markers(self):
@@ -149,7 +150,7 @@ source = { registry = "https://pypi.org/simple" }
 """
         with zipfile.ZipFile(self.archive, "w") as z:
             for name in em.REQUIRED:
-                z.writestr(name if "." in name else name + "/", "")
+                z.writestr(name + "/" if name in em.REQUIRED[1:] else name, "")
             z.writestr("pyproject.toml", '[project]\nname = "basalt"')
             z.writestr("uv.lock", lock)
         data = self.archive.read_bytes()
@@ -163,8 +164,8 @@ source = { registry = "https://pypi.org/simple" }
             self.assertIn("nvidia-cublas>=13,<14", commands[2])
             self.assertNotIn("nvidia-cuda-runtime>=13,<14", commands[2])
         self.assertEqual(em.pins(path), {"numpy": "2.5.3"})
-        with patch.dict(os.environ, PATH=""):
-            self.assertEqual(engine_env.missing_dlls(path), ["cublas64_13.dll", "cublasLt64_13.dll"])
+        with patch.dict(os.environ, {engine_env.LIB_PATH: ""}), patch.object(engine_env, "cached_libraries", return_value=set()):
+            self.assertEqual(engine_env.missing_dlls(path), list(engine_env.DLLS[1:]))
         with patch.object(em, "hardware", return_value=[]):
             self.assertIn((False, "Нужны numpy==2.5.3"), em.inspect(path))
         with patch.object(em, "run") as run:
@@ -179,7 +180,7 @@ source = { registry = "https://pypi.org/simple" }
             run.assert_not_called()
 
     def test_local_dll_path_for_version_and_server(self):
-        dlls = self.base/".venv/Lib/site-packages/nvidia/cu13/bin/x64"
+        dlls = engine_env.site_packages(self.base/".venv") / "nvidia/cu13/bin/x64"
         dlls.mkdir(parents=True)
         for name in engine_env.DLLS:
             (dlls/name).touch()
@@ -187,7 +188,7 @@ source = { registry = "https://pypi.org/simple" }
                                                                    return_value="v0.7.3") as version:
             self.assertEqual(engine_env.missing_dlls(self.base), [])
             self.assertEqual(lab.engine_version(self.base), "0.7.3")
-            self.assertIn(str(dlls), version.call_args.kwargs["env"]["PATH"])
+            self.assertIn(str(dlls), version.call_args.kwargs["env"][engine_env.LIB_PATH])
             self.assertEqual(os.environ["PATH"], "unmodified")
 
     def test_wizard_update_and_explicit_switch_preserve_profiles(self):
@@ -202,12 +203,13 @@ source = { registry = "https://pypi.org/simple" }
         for version in ("0.7.2", "0.7.3"):
             engine = self.folder/("basalt-v"+version)
             (engine/"bin").mkdir(parents=True)
-            (engine/"bin/basalt.exe").touch()
+            (engine/native.BINARY).touch()
         old = self.folder/"basalt-v0.7.2"
         app.activate_engine(old)
         app.profiles["saved"] = {"engine":str(old)}
         dialog = EngineDialog(app, True)
-        self.assertEqual(dialog.release.get(), "0.10.0")
+        self.assertEqual(dialog.release.get(), "0.11.0")
+        self.assertIn("0.10.0", dialog.items)
         self.assertIn("0.8.0", dialog.items)
         self.assertIn("0.7.3", dialog.items)
 

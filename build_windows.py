@@ -8,18 +8,15 @@ import sys
 import tempfile
 import zipfile
 
+from distribution import FILES as COMMON
+from distribution import publish
 from launcher import VERSION
 
 ROOT = Path(__file__).resolve().parent
 BASE = Path(sys.base_prefix)
 DIST = ROOT / "dist"
 NAME = f"Test-AI-Lab-Windows-v{VERSION}"
-FILES = ("launcher.py", "download_dialog.py", "downloads.py", "lab.py", "compatibility.py",
-         "decode_benchmark.py", "decode_ui.py",
-         "manual_args.py", "manual-parameters-0.8.0.txt", "manual-parameters-0.10.0.txt",
-         "placement.py", "reports.py", "prompts.py", "benchmark_log.py",
-         "basalt_host.py", "engine_env.py", "engine_manager.py", "engine_dialog.py", "benchmark_results.py",
-         "test-ai-lab.ico", "README.md", "LICENSE", "Test AI Lab.cmd",
+FILES = COMMON + ("Test AI Lab.cmd",
          "manual-tests/run.cmd", "manual-tests/32GB.cmd", "manual-tests/64GB.cmd")
 
 
@@ -62,7 +59,7 @@ def build():
                 if file.is_file() and "__pycache__" not in file.parts:
                     z.write(file, file.relative_to(temp))
         output = DIST / archive.name
-        archive.replace(output)
+        publish(archive, output)
         print(output, hashlib.sha256(output.read_bytes()).hexdigest())
 
 

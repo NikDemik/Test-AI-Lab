@@ -28,7 +28,8 @@ class BenchmarkLogTests(unittest.TestCase):
         level = self.folder / "256K"
         level.mkdir()
         (self.folder / "answers.json").write_text("{}", encoding="utf-8")
-        results = level / "results.jsonl"
+        results = self.folder / level.name.lower() / "results.jsonl"
+        results.parent.mkdir(exist_ok=True)
         results.write_text(json.dumps({"case_id": "NIAH-01", "error": ERROR}) + "\n", encoding="utf-8")
         runner = SimpleNamespace(discover_levels=lambda path: [level], load_level_cases=lambda *a: [],
                                  find_new_basalt_request=lambda: None,

@@ -25,7 +25,7 @@ TASKS = {
             "координаты, население, климат и пять достопримечательностей с описанием.",
 }
 CHOICES = {
-    "modes": ("gpu0", "gpu1", "peer", "split"),
+    "modes": ("gpu0", "gpu1", "peer", "split", "tensor"),
     "kv": compat.KV_FORMATS,
     "effort": ("none", "low", "medium", "high", "max"),
     "spec": ("off", "auto"),
@@ -104,13 +104,13 @@ class Plan:
                 f"Пропущено сочетаний  {len(self.skipped)}")
 
 
-def exclusion(config, model, version, cards):
+def exclusion(config, model, version, cards, devices):
     c = config
-    count = 2 if c.mode in ("peer", "split") else 1
+    count = 2 if c.mode in ("peer", "split", "tensor") else 1
     if cards < count or (c.mode == "gpu1" and cards < 2):
         return "Выбранная GPU недоступна.", ""
     result = compat.check(model, version, count, c.mode, c.kv, c.window,
-                          ple_io=None if c.ple == "auto" else c.ple)
+                          ple_io=None if c.ple == "auto" else c.ple, cards=devices[:count])
     if result.error:
         return result.error, ""
     family = model.family
@@ -136,7 +136,7 @@ def exclusion(config, model, version, cards):
     return "", warning.strip()
 
 
-def plan(settings, path, version, cards):
+def plan(settings, path, version, cards, *, devices=()):
     model = compat.identify(path)
     values = defaults(compat.check(model, version, 1, "gpu0").formats[0])
     if not isinstance(settings, dict) or settings.keys() - values.keys():
@@ -168,7 +168,7 @@ def plan(settings, path, version, cards):
     axes = ("modes", "windows", "kv", "effort", "spec", "budget", "ple")
     for parts in product(*(parsed[k] for k in axes)):
         config = Config(*parts)
-        error, warning = exclusion(config, model, version, cards)
+        error, warning = exclusion(config, model, version, cards, devices)
         if warning and warning not in result.warnings:
             result.warnings.append(warning)
         for case in product(parsed["inputs"], parsed["outputs"], parsed["tasks"], parsed["prefix"]):

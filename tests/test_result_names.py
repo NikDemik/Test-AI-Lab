@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import platform_tools as native
 from unittest.mock import patch
 
 import lab
@@ -24,7 +25,7 @@ class ResultNameTests(unittest.TestCase):
 
     def run_launcher(self, **overrides):
         (self.root / "bin").mkdir()
-        (self.root / "bin/basalt.exe").touch()
+        (self.root / native.BINARY).touch()
         self.enterContext(patch.object(lab, "ROOT", self.root))
         self.enterContext(patch.object(lab, "gpu_list", return_value=self.cards))
         self.enterContext(patch.object(lab, "memory", return_value={"total_mib": 65536, "free_mib": 32768}))

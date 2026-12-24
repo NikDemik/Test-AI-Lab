@@ -6,8 +6,10 @@ import hashlib
 from itertools import product
 import json
 import os
+import platform_tools as native
 import re
 from pathlib import Path
+import signal
 import struct
 import subprocess
 import sys
@@ -29,10 +31,10 @@ BENCH = ROOT.parent / "llm-context-benchmark-ru"
 BENCH_URL = ""  # Ссылка на репозиторий после публикации LLM Context Benchmark RU.
 BENCH_FILES = ("run_context_benchmark.py", "collect_basalt_stats.py", "save_environment.py",
                "summarize_basalt_stats.py", "answers.json", "manifest.csv")
-DEFAULT_MODELS = Path(r"F:\AI\models")
-DEFAULT_ENGINE = Path(r"G:\AI\App\basalt-v0.7.2")
+DEFAULT_MODELS = Path(r"F:\AI\models") if native.WINDOWS else ROOT / "models"
+DEFAULT_ENGINE = Path(r"G:\AI\App\basalt-v0.11.0") if native.WINDOWS else ROOT / "engines/basalt-v0.11.0"
 DEFAULT_MODEL = "Qwen4-35B-A3B-NVFP4-U"
-MODES = {"gpu0": "0", "gpu1": "1", "split": "0,1", "peer": "0,1"}
+MODES = {"gpu0": "0", "gpu1": "1", "split": "0,1", "peer": "0,1", "tensor": "0,1"}
 
 
 def benchmark_ready():
@@ -58,6 +60,8 @@ def parse_args():
     p.add_argument("--mode", nargs="+", choices=MODES)
     p.add_argument("--vision", choices=["off", "on"], nargs="+")
     p.add_argument("--kv", type=str.lower, choices=KV_FORMATS, help="формат KV-кэша (по умолчанию зависит от модели)")
+    p.add_argument("--kv-resident", type=int, help="число ячеек KV в видеопамяти")
+    p.add_argument("--kv-disk", help="папка для дискового KV-кэша INT8")
     p.add_argument("--ple-io", type=str.lower, choices=manual_args.PLE_MODES, help="чтение таблицы PLE с SSD или из ОЗУ")
     p.add_argument("--ram", type=int, help="проверить объём установленной ОЗУ в ГиБ")
     p.add_argument("--max-k", type=int, default=1024)
@@ -72,6 +76,9 @@ def parse_args():
     p.add_argument("--manual-args", help="флаги basalt serve для одной модели")
     p.add_argument("--decode-settings", help="параметры серии Decode в виде JSON")
     args = p.parse_args()
+    if args.kv_disk is not None or args.kv_resident is not None:
+        if args.manual_args is not None or args.stage == "decode":
+            p.error("Укажите параметры KV в ручной строке. Для Decode эти параметры недоступны.")
     if args.stage == "decode":
         if (args.manual_args is not None or args.mode or args.contexts or args.kv or args.ple_io
                 or args.cases or args.vision or not args.adapt_prompts or args.max_k != 1024):
@@ -119,8 +126,9 @@ def select_models(args):
     if args.stage == "plan":
         print("Найдены модели:", *(f.name for f in models), sep="\n  ")
     if args.model.lower() != "all":
-        models = [f for f in models if args.model.lower() in (f.stem.lower(), f.name.lower(),
-                  str(f.relative_to(args.models)).lower())]
+        exact = [f for f in models if f.relative_to(args.models) == Path(args.model)]
+        models = exact or [f for f in models if args.model.lower() in (f.stem.lower(), f.name.lower(),
+                           str(f.relative_to(args.models)).lower())]
         if len(models) > 1:
             raise ValueError("Несколько файлов с этим именем. Уточните папку --models.")
     if not models:
@@ -132,8 +140,8 @@ def engine_version(directory):
     """Prefer the binary's own version even if the directory was renamed."""
     try:
         version = subprocess.check_output(
-            [str(directory / "bin/basalt.exe"), "--version"], cwd=directory, text=True, env=engine_env(directory),
-            stderr=subprocess.STDOUT, timeout=8, creationflags=subprocess.CREATE_NO_WINDOW)
+            [str(directory / native.BINARY), "--version"], cwd=directory, text=True, env=engine_env(directory),
+            stderr=subprocess.STDOUT, timeout=8, creationflags=native.NO_WINDOW)
         match = re.search(r"\b[vV]?(\d+\.\d+\.\d+)\b", version)
         if match:
             return match[1]
@@ -162,23 +170,40 @@ def vision_target(model, gpu, enabled):
     return gpu.split(",")[-1]
 
 
-def launch_defaults(model, version):
+def launch_defaults(model, version, mode=None):
     entry = {"max-running": 1, "reasoning-effort": "none", "fit-max-tokens": True}
-    if version == "0.10.0" and model.family == "ERNIE":
+    if version in compatibility.V010_PLUS and model.family == "ERNIE":
         del entry["max-running"]
     settings = {"ram-reserve-mib": 1024}
-    if model.family not in (compatibility.MUSE, compatibility.MISTRAL) and (
-            version != "0.10.0" or model.family in (compatibility.Q4, compatibility.FN)):
+    if mode != "tensor" and model.family not in (compatibility.MUSE, compatibility.MISTRAL) and (
+            version not in compatibility.V010_PLUS or model.family in (compatibility.Q4, compatibility.FN)):
         settings["resident-experts"] = True
     return entry, settings
 
 
-def configuration(model, mode, vision, k, port, kv=None, version=None, ple_io=None):
+def cache_settings(mode, resident, disk):
+    settings = {}
+    if resident is not None:
+        settings["kv-resident"] = resident
+    if disk is not None:
+        settings["kv-disk"] = disk
+        if mode == "peer":
+            settings["no-prompt-split"] = True
+    return settings
+
+
+def engine_args(settings):
+    return [word for key, value in settings.items()
+            for word in (["--" + key] if value is True else ["--" + key, str(value)])]
+
+
+def configuration(model, mode, vision, k, port, kv=None, version=None, ple_io=None, kv_resident=None, kv_disk=None):
     gpu = MODES[mode]
     pack = compatibility.identify(model)
     if kv is None:
         kv = pack.default_kv
-    defaults, settings = launch_defaults(pack, version)
+    defaults, settings = launch_defaults(pack, version, mode)
+    settings.update(cache_settings(mode, kv_resident, kv_disk))
     entry = {"model": str(model), "alias": model.stem, "gpu": gpu, "kv": kv,
              "max-context": k * 1024, **defaults, "vision": vision_target(model, gpu, vision == "on")}
     if "," in gpu:
@@ -199,7 +224,8 @@ def config_for(args, spec, port, devices):
         configure_peer(cfg, args.version, devices, opts.extra)
         return cfg
     return configuration(model, mode, vision, k, port, getattr(args, "kv", None),
-                         getattr(args, "version", None), getattr(args, "ple_io", None))
+                         getattr(args, "version", None), getattr(args, "ple_io", None),
+                         getattr(args, "kv_resident", None), getattr(args, "kv_disk", None))
 
 
 def save(path, obj):
@@ -415,7 +441,9 @@ def run_id(args, spec, cards, ram, *, original=False, create=True):
     model, mode, vision, k = spec
     stat = model.stat()
     cfg = config_for(args, spec, 0, MODES[mode])
-    key = [cfg, stat.st_size, stat.st_mtime_ns, str(args.engine), cards, ram]
+    # Keep existing run IDs when discovery adds the GPU architecture for Tensor checks.
+    identity_cards = [{k: v for k, v in card.items() if k != "compute_cap"} for card in cards]
+    key = [cfg, stat.st_size, stat.st_mtime_ns, str(args.engine), identity_cards, ram]
     suffix = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:10]
     runs = args.out / "runs"
     # Continue series started with either of the older directory formats.
@@ -449,10 +477,12 @@ def compatible_specs(args, specs, cards):
         devices = manual_args.devices(opts, cards) if opts else MODES[mode]
         model = compatibility.identify(path)
         target = opts.vision if opts else vision_target(path, devices, vision == "on")
+        extra = opts.extra if opts else engine_args(cache_settings(
+            mode, getattr(args, "kv_resident", None), getattr(args, "kv_disk", None)))
         result = compatibility.check(model, args.version, len(devices.split(",")), mode,
                                      opts.kv if opts else args.kv or model.default_kv,
                                      opts.max_context if opts else int(k * 1024),
-                                     opts.extra if opts else (), vision=target,
+                                     extra, vision=target, cards=[cards[int(i)] for i in devices.split(",")],
                                      ple_io=opts.ple_io if opts else getattr(args, "ple_io", None))
         if opts and model.family == compatibility.INK and opts.vision not in ("off", "dynamic"):
             raise ValueError("Для Inkling укажите --vision dynamic или --vision off.")
@@ -482,7 +512,7 @@ def main():
         raise ValueError(f"Ожидалось {args.ram} ГБ, обнаружено {ram} ГБ. Запуск отменён.")
     if ram not in (32, 64) and args.ram is None and args.stage not in ("plan", "serve", "decode"):
         raise ValueError(f"Вне серии 32/64 ГБ. Для отдельной серии укажите --ram {ram}.")
-    binary = args.engine / "bin/basalt.exe"
+    binary = args.engine / native.BINARY
     if not binary.is_file():
         raise FileNotFoundError(binary)
     args.version = engine_version(args.engine)
@@ -491,7 +521,7 @@ def main():
     print(f"Basalt {args.version} · KV-кэш {requested_kv or 'по умолчанию'}" +
           (f" · PLE-IO {ple_io}" if ple_io else ""))
     supported = list(MODES) if len(cards) >= 2 else ["gpu0"]
-    modes = list(dict.fromkeys(args.mode or supported))
+    modes = list(dict.fromkeys(args.mode or [m for m in supported if m != "tensor"]))
     if set(modes) - set(supported):
         raise ValueError("Для выбранного режима нужна вторая карта.")
     models = select_models(args)
@@ -517,12 +547,10 @@ def main():
         print(f"{ram} ГБ | {', '.join(modes)} | vision {', '.join(args.vision)} | комбинаций: {len(specs)}")
     if args.stage == "plan":
         return 0
-    import msvcrt
     args.out.mkdir(parents=True, exist_ok=True)
     with (ROOT / ".lab.lock").open("a+b") as lock:
-        lock.seek(0)
         try:
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            native.lock_file(lock)
         except OSError as exc:
             raise ValueError("Уже идёт запуск Test AI Lab. Дождитесь его окончания.") from exc
         if args.stage == "decode":
@@ -544,7 +572,7 @@ def main():
 
 
 def run_decode(args, model, cards, ram):
-    schedule = decode.plan(args.decode_settings, model, args.version, len(cards))
+    schedule = decode.plan(args.decode_settings, model, args.version, len(cards), devices=cards)
     print(schedule.headline(), flush=True)
     for msg in schedule.warnings + schedule.skipped:
         print(msg, flush=True)
@@ -613,6 +641,9 @@ def run_stages(args, specs, cards, ram):
 
 if __name__ == "__main__":
     try:
+        if not native.WINDOWS:
+            # Let the server context shut down its entire process group on Stop.
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
         sys.exit(main())
     except KeyboardInterrupt:
         print("\nОстановлено. Для продолжения повторите команду.")

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import platform_tools as native
 from unittest.mock import patch
 
 import decode_benchmark as db
@@ -20,6 +21,21 @@ INK = Path("Inkling-2-Mini-NVFP4-MX8.basalt")
 
 
 class DecodeTests(unittest.TestCase):
+    def test_tensor_schedule_and_gpu_capability(self):
+        for path in (Path("Qwen4-35B-A3B-NVFP4-U.basalt"), Path("Mistral-5-Nano-Preview-MXFP4.basalt")):
+            settings = dict(modes="tensor")
+            self.assertFalse(db.plan(settings, path, "0.11.0", 1).groups)
+            self.assertFalse(db.plan(settings, path, "0.10.0", 2).groups)
+            cards = [dict(index="0", compute_cap="12.0"), dict(index="1", compute_cap="8.9")]
+            self.assertFalse(db.plan(settings, path, "0.11.0", 2, devices=cards).groups)
+            cards[1]["compute_cap"] = "12.0"
+            config, = db.plan(settings, path, "0.11.0", 2, devices=cards).groups
+            cfg = lab.configuration(path, config.mode, "off", 8, 8080, config.kv, "0.11.0")
+            config.apply(cfg)
+            self.assertEqual(cfg["models"][0]["gpu-mode"], "tensor")
+            self.assertNotIn("resident-experts", cfg["engine"])
+        self.assertFalse(db.plan(settings, QWEN, "0.11.0", 2).groups)
+
     def test_basalt_0100(self):
         for name, mode, kv in (("Muse-Glimmer-1.5-30B-NVFP4", "split", "nvfp4"),
                                ("Mistral-5-Nano-Preview-MXFP4", "peer", "fp8")):
@@ -119,7 +135,7 @@ class DecodeTests(unittest.TestCase):
         model = base / QWEN
         model.touch()
         (base / "bin").mkdir()
-        (base / "bin/basalt.exe").touch()
+        (base / native.BINARY).touch()
         cards = [dict(index=str(i), name=f"GPU {i}", **{"memory.total": "16384"}) for i in range(2)]
         mem = dict(total_mib=96*1024, free_mib=60000)
         options = dict(file=model.name, models=str(base), engine=str(base), gpu=[], manual=True,

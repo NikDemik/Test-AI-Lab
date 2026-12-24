@@ -2,6 +2,7 @@
 import tempfile
 import tkinter as tk
 import unittest
+import platform_tools as native
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ class ConfigurationTests(unittest.TestCase):
                                     (QWEN, "gpu0", "0"), (QWEN, "gpu1", "1"), (QWEN, "peer", "1")]:
             for enabled in ("off", "on"):
                 with self.subTest(model=model, mode=mode, vision=enabled):
-                    for version in ("0.7.3", "0.8.0", "0.10.0"):
+                    for version in ("0.7.3", "0.8.0", "0.10.0", "0.11.0"):
                         cfg = lab.configuration(Path(model), mode, enabled, 32, 8080, version=version)
                         self.assertEqual(cfg["models"][0]["vision"], target if enabled == "on" else "off")
                         self.assertNotIn("resident-budget-gib", cfg["engine"])
@@ -40,6 +41,7 @@ class ProfileTests(unittest.TestCase):
             (folder / (QWEN if name == "qwen" else INK)).touch()
         self.enterContext(patch.object(launcher, "PREFS", self.base / "launcher.json"))
         self.enterContext(patch.object(launcher, "PROFILES", self.base / "model_profiles.json"))
+        self.enterContext(patch.object(launcher, "ENGINE_SETTINGS", self.base / "engine_settings.json"))
         cards = [{"index": str(i), "name": f"Test {i}", "memory.total": "16384"} for i in range(2)]
         self.enterContext(patch.object(lab, "gpu_list", return_value=cards))
         self.enterContext(patch.object(lab, "memory", return_value={"total_mib": 65536}))
@@ -52,10 +54,59 @@ class ProfileTests(unittest.TestCase):
         self.addCleanup(self.root.destroy)
         self.app = launcher.Launcher(self.root)
 
+    def tearDown(self):
+        # Each Toplevel removes its own Tcl commands on destroy.
+        for callback in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.tk.call("after", "cancel", callback)
+
     def select(self, path):
         app = self.app
         app.model.set(next(k for k, v in app.model_paths.items() if Path(v) == path))
         app.select_model()
+
+    def test_navigation_and_empty_setup(self):
+        app = self.app
+        app.models.set(str(self.base / "empty"))
+        app.engine.set("")
+        app.scan()
+        self.assertFalse(app.action.instate(["disabled"]))
+        with patch.object(app, "manage_engine") as manage:
+            app.action.invoke()
+            manage.assert_called_once_with(True)
+        app.paths_button.invoke()
+        self.assertEqual(app.paths.winfo_manager(), "pack")
+        app.log_button.invoke()
+        self.assertEqual(app.panel.winfo_manager(), "pack")
+        app.log_button.invoke()
+        self.assertFalse(app.panel.winfo_manager())
+        for index in (2, 1, 0):
+            app.nav.items[index].invoke()
+            self.root.update()
+            self.assertEqual(app.tabs.index("current"), index)
+            self.assertEqual(bool(app.source.winfo_manager()), index != 2)
+
+    def test_tasks_map_to_cli_and_keep_profile(self):
+        app = self.app
+        engine = self.base / "basalt-v0.11.0"
+        (engine / "bin").mkdir(parents=True)
+        (engine / native.BINARY).touch()
+        app.engine.set(str(engine))
+        for task, stage in (("serve", "serve"), ("probe", "probe"), ("bench", "test"), ("serve", "serve")):
+            app.task_buttons[task].invoke()
+            cmd = launcher.command(app.options(), self.base)
+            self.assertEqual(cmd[cmd.index("-u") + 2], stage)
+            self.assertEqual(app.task.get(), task)
+            self.assertEqual(bool(app.test_options.winfo_manager()), task != "serve")
+
+    def test_direct_open_restores_profile(self):
+        app = self.app
+        app.context.set("64K")
+        app.save_profile()
+        for folder, name in (("qwen", QWEN), ("ink", INK)):
+            with patch("launcher.filedialog.askopenfilename", return_value=str(self.base / folder / name)):
+                app.pick_model()
+            self.assertEqual(app.options()["file"], name)
+        self.assertEqual(app.context.get(), "64K")
 
     def test_decode_tab_and_comparison(self):
         app = self.app
@@ -248,11 +299,70 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(restored.options()["flags"], flags)
         self.assertEqual(restored.options()["engine"], "basalt-v0.10.0")
 
+    def test_0110_tensor_and_disk_profile(self):
+        app = self.app
+        engine = self.base / "basalt-v0.11.0"
+        (engine / "bin").mkdir(parents=True)
+        (engine / native.BINARY).touch()
+        model = self.base / "Qwen4-35B-A3B-NVFP4-U.basalt"
+        model.touch()
+        app.engine.set(str(engine))
+        app.use_download(self.base, model, False)
+        app.gpu[1].set(True)
+        app.mode.set("Tensor")
+        app.vision.set(True)
+        app.context.set("128K")
+        app.sync()
+        self.assertIn("Tensor", app.mode_box["values"])
+        self.assertFalse(app.action.instate(["disabled"]))
+        app.fill_flags()
+        self.assertIn("--gpu-mode tensor", app.options()["flags"])
+        self.assertIn("--vision 1", app.options()["flags"])
+        self.assertNotIn("--resident-experts", app.options()["flags"])
+        app.kv_disk.set(str(self.base / "Cache dir"))
+        self.assertTrue(app.action.instate(["disabled"]))
+        app.kv_resident.set("32768")
+        self.assertFalse(app.action.instate(["disabled"]))
+        app.mode.set("Peer")
+        app.sync()
+        app.fill_flags()
+        opts = manual_args.parse(app.options()["flags"])
+        self.assertIn(str(self.base / "Cache dir"), opts.extra)
+        self.assertIn("--no-prompt-split", opts.extra)
+        cmd = launcher.command(app.options(), self.base)
+        with patch.object(lab.sys, "argv", cmd[cmd.index("-u")+1:]):
+            args = lab.parse_args()
+        args.version = "0.11.0"
+        spec = (model, "peer", "on", 128)
+        self.assertEqual(lab.compatible_specs(args, [spec], app.cards), [spec])
+        cfg = lab.config_for(args, spec, 8080, "0,1")
+        self.assertEqual(cfg["engine"]["kv-disk"], str(self.base / "Cache dir"))
+        self.assertEqual(cfg["engine"]["kv-resident"], 32768)
+        self.assertTrue(cfg["engine"]["no-prompt-split"])
+        app.mode.set("Tensor")
+        app.sync()
+        app.fill_flags()
+        app.save_profile()
+        self.select(Path("ink") / INK)
+        self.assertEqual(app.options()["kv_disk"], "")
+        self.assertNotIn("Tensor", app.mode_box["values"])
+        self.select(Path(model.name))
+        self.assertEqual(app.mode.get(), "Tensor")
+        self.assertEqual(app.kv_resident.get(), "32768")
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        other = launcher.Launcher(window)
+        self.assertEqual(other.options()["mode"], "Tensor")
+        self.assertEqual(other.kv_disk.get(), str(self.base / "Cache dir"))
+        other.engine.set("basalt-v0.10.0")
+        self.assertTrue(other.action.instate(["disabled"]))
+        self.assertEqual(other.mode.get(), "Tensor")
+
     def test_adaptation_control(self):
         app = self.app
         engine = self.base / "engine"
         (engine / "bin").mkdir(parents=True)
-        (engine / "bin/basalt.exe").touch()
+        (engine / native.BINARY).touch()
         app.engine.set(str(engine))
         self.assertTrue(app.adapt_box.instate(["disabled"]))
         app.benchmark.set(True)
@@ -283,8 +393,8 @@ class ProfileTests(unittest.TestCase):
     def test_manual_help_matches_selected_engine(self):
         from tkinter.scrolledtext import ScrolledText
         guides = {v: (lab.ROOT / f"manual-parameters-{v}.txt").read_text(encoding="utf-8")
-                  for v in ("0.8.0", "0.10.0")}
-        for version in ("0.8.0", "0.10.0", "0.7.3"):
+                  for v in ("0.8.0", "0.10.0", "0.11.0")}
+        for version in (*guides, "0.7.3"):
             engine = self.base / ("basalt-v" + version)
             docs = engine / "docs/configuration"
             docs.mkdir(parents=True)

@@ -15,10 +15,12 @@ import launcher
 import manual_args
 
 
-def write_pack(path, meta, projector=False):
+def write_pack(path, meta, projector=False, sections=()):
     payload = json.dumps(meta).encode()
     header = bytearray(65536)
-    struct.pack_into("<8sIIQ", header, 0, b"BASALTMF", 2, 1 + projector, len(header) + len(payload))
+    struct.pack_into("<8sIIQ", header, 0, b"BASALTMF", 2, 1 + projector + len(sections), len(header) + len(payload))
+    for i, section in enumerate(sections, 1 + projector):
+        struct.pack_into("<64s", header, 64 + i*128, section)
     if projector:
         struct.pack_into("<64s", header, 192, b"vision/mmproj")
     struct.pack_into("<64sQQ32s", header, 64, b"meta", len(header), len(payload),
@@ -66,7 +68,7 @@ class CompatibilityTests(unittest.TestCase):
         path = self.base / "Qwen4-35B-A3B-MXFP8.basalt"
         write_pack(path, {"name": "Qwen4-35B-A3B", "checkpoint": {"experts": {"format": "mxfp8"}}})
         flags = "--gpu 0,1 --gpu-mode peer --kv nvfp4 --vision 1 --resident-budget-gib 10"
-        for version in ("0.7.3", "0.8.0", "0.10.0"):
+        for version in ("0.7.3", "0.8.0", "0.10.0", "0.11.0"):
             self.assertTrue(c.check(mx, version, 2, "split").error)
             args = SimpleNamespace(manual=manual_args.parse(flags), version=version)
             spec = (path, "peer", "on", 8)
@@ -130,7 +132,7 @@ class CompatibilityTests(unittest.TestCase):
                     self.assertTrue(c.check(model, "0.8.0", 1, None).error)
                     for mode, devices in lab.MODES.items():
                         result = c.check(model, "0.10.0", len(devices.split(",")), mode, model.default_kv)
-                        self.assertEqual(bool(result.error), mode == ("peer" if model.family == c.MUSE else "split"))
+                        self.assertEqual(bool(result.error), mode in ("tensor", "peer" if model.family == c.MUSE else "split"))
                         cfg = lab.configuration(path, mode, "on", 32, 8080, version="0.10.0")
                         self.assertEqual(cfg["models"][0]["vision"], "dynamic")
                         self.assertEqual(cfg["models"][0]["kv"], "fp16" if model.family == c.MUSE else "fp8")
@@ -224,6 +226,82 @@ class CompatibilityTests(unittest.TestCase):
                                   version="0.10.0")
         self.assertNotIn("max-running", ernie["models"][0])
         self.assertEqual(ernie["models"][0]["kv"], "fp8")
+
+    def test_0110_tensor_pack_sections_and_order(self):
+        meta = {"name": "Qwen4-35B-A3B", "checkpoint": {"experts": {"format": "nvfp4"}}}
+        for sections in ((), (b"dense_i8",), (b"hc_fp8",), (b"dense_i8", b"hc_fp8")):
+            path = self.base / f"model-{len(sections)}-{sections[:1]}.basalt"
+            write_pack(path, meta, sections=sections)
+            pack = c.identify(path)
+            self.assertEqual(pack.tensor_rows, len(sections) == 2)
+            self.assertEqual(bool(c.check(pack, "0.11.0", 2, "tensor").error), len(sections) != 2)
+            self.assertFalse(c.check(pack, "0.11.0", 2, "peer").error)
+        flags = "--gpu 1,0 --gpu-mode tensor --kv int8 --diag-tensor-link=host --drafter mtp"
+        args = SimpleNamespace(manual=manual_args.parse(flags), version="0.11.0")
+        spec = (path, "tensor", "off", 8)
+        self.assertEqual(lab.compatible_specs(args, [spec], self.cards), [spec])
+        self.assertEqual(lab.config_for(args, spec, 8080, "1,0")["models"][0]["gpu"], "1,0")
+        self.assertIn("--diag-tensor-link=host", args.manual.extra)
+        for arg in ("--drafter dmtp", "--diag-tensor-link bad", "--kv-pool full --vision-cache-mib -1"):
+            args.manual = manual_args.parse(flags + " " + arg)
+            with self.assertRaises(ValueError):
+                lab.compatible_specs(args, [spec], self.cards)
+        for quant in ("MXFP8", "STQ", "EXL3"):
+            self.assertTrue(c.check(c.Model(c.Q4, quant, True), "0.11.0", 2, "tensor").error)
+        for family in c.FORMATS:
+            if family not in (c.MISTRAL, c.Q4):
+                self.assertTrue(c.check(c.Model(family, "", True), "0.11.0", 2, "tensor").error, family)
+            self.assertFalse(c.check(c.Model(family, "", True), "0.11.0", 1, "gpu0").error, family)
+
+    def test_0110_mistral_tensor(self):
+        m = c.Model(c.MISTRAL, "MXFP4", True)
+        for count in (1, 3):
+            self.assertTrue(c.check(m, "0.11.0", count, "tensor").error)
+        self.assertTrue(c.check(m, "0.10.0", 2, "tensor").error)
+        self.assertTrue(c.check(m, "0.11.0", 2, "tensor", vision="dynamic").error)
+        self.assertFalse(c.check(m, "0.11.0", 2, "peer", vision="dynamic").error)
+        self.assertFalse(c.check(m, "0.11.0", 2, "tensor", "fp8", extra=("--spec=0", "--draft-vocab=none")).error)
+        for flag in ("--kv-pool full", "--max-running=2", "--draft-vocab none", "--ple-io direct",
+                     "--resident-experts", "--kv-disk x", "--suffix-draft 0"):
+            opts = manual_args.parse("--gpu 0,1 --gpu-mode tensor " + flag)
+            self.assertTrue(c.check(m, "0.11.0", 2, "tensor", extra=opts.extra, ple_io=opts.ple_io).error, flag)
+
+    def test_0110_disk_cache(self):
+        flags = '--kv int8 --kv-resident 20480 --kv-disk "D:\\Cache dir" --max-context 131072'
+        for family in (c.Q4, c.FN):
+            pack = c.Model(family, "NVFP4", True)
+            def problem(text, mode="gpu0", version="0.11.0"):
+                opts = manual_args.parse(text)
+                return c.check(pack, version, 1 if mode == "gpu0" else 2, mode,
+                               opts.kv, opts.max_context, opts.extra).error
+            self.assertFalse(problem(flags))
+            self.assertFalse(problem(flags + " --no-prompt-split", "peer"))
+            self.assertTrue(problem(flags, "peer"))
+            self.assertTrue(problem(flags, "split"))
+            self.assertTrue(problem(flags, version="0.10.0"))
+            self.assertIn("32896", problem(flags + " --spec 16"))
+            self.assertFalse(problem(flags.replace("20480", "32896") + " --spec 16"))
+            for bad in ("--kv-disk x", "--kv int8 --kv-disk x", flags.replace("int8", "nvfp4"),
+                        flags.replace("20480", "20479"), flags + " --max-running 2", flags + " --listen-fd 3",
+                        flags + " --conversation-cache-disk-mib=1024", flags + " --conversation-cache-mib 64",
+                        flags + " --conversation-cache-park-mode wrong", flags + " --conversation-cache-page-lock 1"):
+                self.assertTrue(problem(bad), bad)
+            self.assertFalse(problem(flags + " --conversation-cache-page-lock off --conversation-cache-park-mode auto"
+                                     " --vision-cache-mib=0 --prompt-cache-every 16384"))
+
+    def test_0110_muse_quantization(self):
+        for quant, file_type in (("STQ", 46), ("MXFP8", 46), ("NVFP4", 0)):
+            path = self.base / (quant + ".basalt")
+            data = {"arch": "museglimmer", "gguf_kv": {"general.file_type": file_type,
+                                                      "museglimmer.vision.block_count": 50}}
+            if quant == "STQ":
+                data["stq"] = {"layout": "PAIR1"}
+            write_pack(path, data)
+            model = c.identify(path)
+            self.assertEqual(model.quant, quant)
+            self.assertEqual(bool(c.check(model, "0.10.0", 1, None).error), quant != "NVFP4")
+            self.assertFalse(c.check(model, "0.11.0", 8, "split", "nvfp4", vision="dynamic").error)
+            self.assertTrue(c.check(model, "0.11.0", 2, "peer").error)
 
     def test_gemma_projector_and_cli(self):
         args = SimpleNamespace(manual=None, version="0.7.3", kv=None)

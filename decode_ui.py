@@ -1,6 +1,7 @@
 """Tk controls for Decode Benchmark and comparison of saved series."""
 from pathlib import Path
 import tkinter as tk
+from ui import FONT, SIZE
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -8,7 +9,7 @@ import compatibility
 import decode_benchmark as db
 
 LABELS = {
-    "modes": ("Видеокарты", ("GPU 0", "GPU 1", "Peer", "Split")),
+    "modes": ("Видеокарты", ("GPU 0", "GPU 1", "Peer", "Split", "Tensor")),
     "kv": ("KV-кэш", db.CHOICES["kv"]),
     "effort": ("Размышление", db.CHOICES["effort"]),
     "spec": ("Спекуляция", ("Выкл.", "Авто")),
@@ -84,7 +85,8 @@ class DecodeTab(ttk.Frame):
         if not name:
             raise ValueError("Выберите модель.")
         path = Path(self.app.models.get()) / name
-        return db.plan(self.settings(), path, compatibility.folder_version(self.app.engine.get()), len(self.app.cards))
+        return db.plan(self.settings(), path, compatibility.folder_version(self.app.engine.get()),
+                       len(self.app.cards), devices=self.app.cards)
 
     def refresh(self):
         try:
@@ -109,7 +111,7 @@ class DecodeTab(ttk.Frame):
         window.title("Очередь Decode Benchmark")
         window.transient(self.winfo_toplevel())
         ttk.Label(window, text=plan.headline(), style="Bold.TLabel").pack(anchor="w", padx=12, pady=10)
-        text = ScrolledText(window, width=94, height=22, wrap="word", font=("Segoe UI", 10))
+        text = ScrolledText(window, width=94, height=22, wrap="word", font=(FONT, SIZE))
         text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         lines = [*plan.warnings, f"Прогрев до {plan.warmup} токенов на загрузку. Повторов на задание · {plan.repeats}."]
         for i, (config, cases) in enumerate(plan.groups.items(), 1):

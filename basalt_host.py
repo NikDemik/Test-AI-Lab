@@ -1,10 +1,12 @@
-"""Windows host discovery and lifetime of a single private Basalt server."""
+"""Native host discovery and lifetime of a single private Basalt server."""
 import csv
 import ctypes as ct
 from ctypes import wintypes as wt
 import json
 import os
+import platform_tools as native
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +20,14 @@ HTTP = request.build_opener(request.ProxyHandler({}))
 
 
 def memory():
+    if not native.WINDOWS:
+        values = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("MemTotal", "MemAvailable"):
+                values[key] = int(value.split()[0]) // 1024
+        return dict(total_mib=values["MemTotal"], free_mib=values["MemAvailable"])
+
     class MemoryStatus(ct.Structure):
         _fields_ = [("length", wt.DWORD), ("load", wt.DWORD)] + [
             (field, ct.c_uint64) for field in
@@ -34,10 +44,10 @@ def memory():
 def gpu_list():
     if "CUDA_VISIBLE_DEVICES" in os.environ:
         raise ValueError("Уберите CUDA_VISIBLE_DEVICES, чтобы номера совпадали с nvidia-smi.")
-    fields = "index,name,uuid,memory.total,driver_version"
+    fields = "index,name,uuid,memory.total,driver_version,compute_cap"
     out = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=" + fields, "--format=csv,noheader,nounits"],
-        text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW)
+        text=True, timeout=15, creationflags=native.NO_WINDOW)
     cards = [dict(zip(fields.split(","), row)) for row in csv.reader(out.splitlines(), skipinitialspace=True)]
     if not cards or any(c["index"] != str(i) for i, c in enumerate(cards)):
         raise ValueError("Не удалось определить номера GPU через nvidia-smi.")
@@ -104,32 +114,65 @@ def stop_job(kernel, job):
         kernel.CloseHandle(job)
 
 
+def stop_group(proc):
+    """The group can still contain workers after the original process exits."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        proc.wait(timeout=15)
+
+
 @contextmanager
-def server(engine: Path, folder: Path, extra=()):
-    # Wait for job assignment BEFORE basalt.exe can create any descendants.
+def isolated_process(cmd, engine, env, output, *, installer=False):
+    """Own only our descendants, for both installations and inference."""
+    kwargs = dict(cwd=engine, env=env, stdout=output, stderr=subprocess.STDOUT)
+    if not native.WINDOWS:
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, start_new_session=True, **kwargs) as proc:
+            try:
+                yield proc
+            finally:
+                stop_group(proc)
+        return
+
+    # Wait for job assignment BEFORE creating descendants on Windows.
     wrapper = ("import subprocess,sys; "
                "sys.exit(subprocess.call(sys.argv[1:]) if sys.stdin.buffer.read(1) else 1)")
-    cmd = [sys.executable, "-c", wrapper, str(engine / "bin/basalt.exe"),
-           "serve", "--config", str(folder / "config.json"), *extra]
-    env = engine_env(engine)
-    # Basalt writes engine.log under Path.home(). Keep each attempt self-contained.
-    env["USERPROFILE"] = str(folder)
-    with (folder / "server.log").open("wb") as log:
-        kernel, job = create_job()
-        proc = None
-        try:
-            proc = subprocess.Popen(cmd, cwd=engine, env=env, stdin=subprocess.PIPE, stdout=log,
-                                    stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
-            if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
-                raise ct.WinError(ct.get_last_error())
-            proc.stdin.write(b"1")
+    kernel, job = create_job()
+    proc = None
+    try:
+        flags = native.NO_WINDOW if installer else subprocess.CREATE_NEW_PROCESS_GROUP
+        proc = subprocess.Popen([native.PYTHON, "-I", "-c", wrapper, *cmd],
+                                stdin=subprocess.PIPE, creationflags=flags, **kwargs)
+        if not kernel.AssignProcessToJobObject(job, int(proc._handle)):
+            raise ct.WinError(ct.get_last_error())
+        proc.stdin.write(b"1")
+        proc.stdin.close()
+        yield proc
+    finally:
+        if proc:
             proc.stdin.close()
-            yield proc
-        finally:
-            stop_job(kernel, job)
-            if proc:
-                proc.stdin.close()
-                proc.wait(timeout=15)
+        stop_job(kernel, job)
+        if proc:
+            proc.wait(timeout=15)
+            if proc.stdout:
+                proc.stdout.close()
+
+
+@contextmanager
+def server(engine: Path, folder: Path, extra=()):
+    cmd = [engine / native.BINARY, "serve", "--config", str(folder / "config.json"), *extra]
+    env = engine_env(engine)
+    env["USERPROFILE" if native.WINDOWS else "HOME"] = str(folder)
+    with (folder / "server.log").open("wb") as log, isolated_process(cmd, engine, env, log) as proc:
+        yield proc
 
 
 def wait_ready(proc, url, model, timeout, log, *, lazy=False):

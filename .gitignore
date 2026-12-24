@@ -2,6 +2,9 @@
 /launcher.json
 /model_profiles.json
 /engine_settings.json
+/launcher.linux.json
+/model_profiles.linux.json
+/engine_settings.linux.json
 /.lab.lock
 
 # Прогоны и проверки. В manual-tests/ хранятся исходные CMD-сценарии.
@@ -11,6 +14,9 @@
 
 # Отчёты и метрики при нестандартном --out
 runs/
+Decode_[0-9][0-9][0-9][0-9]*/
+decode.jsonl
+decode.csv
 .run-id
 summary.csv
 limits.md
@@ -34,6 +40,7 @@ memory.csv
 /downloads/
 basalt-v[0-9]*.[0-9]*.[0-9]*/
 basalt-v*-windows-*.zip
+basalt-v*-linux-*.tar.gz
 .basalt-*/
 .test-ai-lab.json
 
@@ -49,10 +56,11 @@ basalt-v*-windows-*.zip
 *.crdownload
 *.partial
 
-# Переносимая сборка Windows
+# Сборки приложения для Windows и Linux
 /runtime/
 /Test AI Lab.exe
 Test-AI-Lab-Windows-*.zip
+Test-AI-Lab-Linux-*.tar.gz
 build/
 dist/
 *.pdb

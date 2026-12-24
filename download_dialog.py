@@ -3,6 +3,7 @@ from pathlib import Path
 import queue
 import threading
 import tkinter as tk
+from ui import FONT
 from tkinter import filedialog, ttk
 import webbrowser
 
@@ -29,7 +30,7 @@ class DownloadDialog:
         box = ttk.Frame(w, padding=(22, 18))
         box.pack(fill="both", expand=True)
         box.columnconfigure(0, weight=1)
-        ttk.Label(box, text="Скачать модель", font=("Segoe UI Semibold", 16)).grid(row=0, column=0, sticky="w")
+        ttk.Label(box, text="Скачать модель", font=(FONT, 16, "bold")).grid(row=0, column=0, sticky="w")
         links = ttk.Frame(box)
         links.grid(row=1, column=0, sticky="w", pady=(3, 14))
         for title, url in (("jesdga  /  Hugging Face ↗", lambda: self.pack.source),

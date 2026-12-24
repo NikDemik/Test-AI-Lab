@@ -1,7 +1,8 @@
-"""Небольшой Windows-интерфейс для одиночных запусков Test AI Lab."""
+"""Интерфейс для одиночных запусков Test AI Lab."""
 import ctypes
 import json
 import os
+import platform_tools as native
 from pathlib import Path
 import queue
 import re
@@ -19,15 +20,18 @@ from decode_ui import Comparison, DecodeTab
 from benchmark_results import BenchmarkResults, read_summary
 from download_dialog import DownloadDialog
 from engine_dialog import EngineDialog
+from ui import ACCENT, INK, SOFT, EDGE, FONT, MONO, SIZE, Navigation, Viewport, style_window
 import engine_manager as em
 
-VERSION = "1.4"
+VERSION = "1.5"
 APP_ID = "TestAILab.Launcher"
 ICON = lab.ROOT / "test-ai-lab.ico"
 
-PREFS = lab.ROOT / "launcher.json"
-PROFILES = lab.ROOT / "model_profiles.json"
-ENGINE_SETTINGS = lab.ROOT / "engine_settings.json"
+# Keep each system's paths independent if the source tree is shared with WSL.
+SUFFIX = ".json" if native.WINDOWS else ".linux.json"
+PREFS = lab.ROOT / ("launcher" + SUFFIX)
+PROFILES = lab.ROOT / ("model_profiles" + SUFFIX)
+ENGINE_SETTINGS = lab.ROOT / ("engine_settings" + SUFFIX)
 OUTPUT = lab.ROOT / "manual"
 SUITES = {
     "Контекст · все 12 заданий": "all",
@@ -37,7 +41,7 @@ SUITES = {
     "Быстрая проверка запуска": "probe",
 }
 SIZES = ("8K", "16K", "32K", "64K", "128K", "256K", "512K", "640K", "768K", "896K", "1024K")
-ACCENT, INK, SOFT, EDGE = "#086454", "#172b34", "#526773", "#d9e2e4"
+DUAL_MODES = ("Split", "Peer", "Tensor")
 
 
 def ple_available(model):
@@ -48,7 +52,7 @@ def ple_available(model):
 def sibling_engines(path):
     try:
         return sorted((str(d) for d in Path(path).parent.glob("basalt-v*")
-                       if (d / "bin/basalt.exe").is_file()), reverse=True)
+                       if (d / native.BINARY).is_file()), reverse=True)
     except OSError:
         return []
 
@@ -64,8 +68,8 @@ def command(options, output, *, decode=False):
     models = Path(options["models"])
     model = models / options["file"]
     engine = Path(options["engine"])
-    if not (engine / "bin/basalt.exe").is_file():
-        raise ValueError(r"Выберите папку Basalt, в которой есть bin\basalt.exe.")
+    if not (engine / native.BINARY).is_file():
+        raise ValueError(f"Выберите папку Basalt, в которой есть {native.BINARY}.")
     if not options["models"] or model.suffix.lower() != ".basalt" or not model.is_file():
         raise ValueError("Выберите файл .basalt из списка моделей.")
     gpu = options["gpu"]
@@ -74,7 +78,7 @@ def command(options, output, *, decode=False):
         raise ValueError("Выберите хотя бы одну видеокарту.")
     suite = SUITES[options["suite"]] if not decode and options["benchmark"] else None
     stage = "decode" if decode else "serve" if not suite else "probe" if suite == "probe" else "test"
-    cmd = [str(Path(sys.executable).with_name("python.exe")), "-B", "-X", "utf8", "-u",
+    cmd = [str(native.PYTHON), "-B", "-X", "utf8", "-u",
            str(lab.ROOT / "lab.py"), stage, "--models", str(models), "--model", options["file"],
            "--engine", str(engine), "--out", str(output),
            "--ram", str(round(lab.memory()["total_mib"] / 1024))]
@@ -93,6 +97,9 @@ def command(options, output, *, decode=False):
                 "--vision", "on" if options["vision"] else "off"]
         if ple_available(model):
             cmd += ["--ple-io", options.get("ple_io", "direct")]
+        for key in ("kv_resident", "kv_disk"):
+            if options.get(key):
+                cmd += ["--" + key.replace("_", "-"), options[key]]
     if suite in ("NIAH", "MH", "IF"):
         cmd += ["--cases", *(f"{suite}-{i:02}" for i in range(1, 5))]
     if stage == "test" and not options.get("adapt_prompts", True):
@@ -202,7 +209,7 @@ class HelpSearch(ttk.Frame):
 class AdaptationHelp(tk.Label):
     """Keep the explanation available even when the checkbox is disabled."""
     def __init__(self, parent):
-        super().__init__(parent, text="ⓘ", font=("Segoe UI Symbol", 13), fg=ACCENT,
+        super().__init__(parent, text="ⓘ", font=("Segoe UI Symbol" if native.WINDOWS else FONT, 13), fg=ACCENT,
                          bg="white", cursor="question_arrow", takefocus=True)
         self.tip = None
         for event in ("<Enter>", "<FocusIn>", "<Button-1>"):
@@ -224,7 +231,7 @@ class AdaptationHelp(tk.Label):
                  "Выключено — используется исходный TXT выбранного размера. "
                  "Если файла нет или запрос не помещается, возможна ошибка.",
                  bg=INK, fg="white", justify="left", wraplength=round(330 * scale),
-                 padx=14, pady=10, font=("Segoe UI", 10)).pack()
+                 padx=14, pady=10, font=(FONT, SIZE)).pack()
         tip.update_idletasks()
         x = self.winfo_rootx() + self.winfo_width() - tip.winfo_reqwidth()
         y = self.winfo_rooty() + self.winfo_height() + 5
@@ -270,21 +277,26 @@ class Launcher:
         self.dual = "Split"
         self.mode = tk.StringVar(value=self.dual)
         self.kv = tk.StringVar(value="int8")
+        self.kv_resident = tk.StringVar()
+        self.kv_disk = tk.StringVar()
         self.ple_io = tk.StringVar(value="direct")
         self.context = tk.StringVar(value="8K")
         self.vision = tk.BooleanVar()
         self.benchmark = tk.BooleanVar()
+        self.task = tk.StringVar()
         self.adapt_prompts = tk.BooleanVar(value=True)
         self.suite = tk.StringVar(value=next(iter(SUITES)))
         self.manual = tk.BooleanVar()
         self.server_url = ""
         self.gpu = []
-        self.status = tk.StringVar(value="Готов к запуску")
+        self.status = tk.StringVar(value="Выберите модель")
         self.summary = tk.StringVar()
         self.setup_window()
         self.build()
         self.models.trace_add("write", self.schedule_scan)
         self.context.trace_add("write", self.sync)
+        self.kv_resident.trace_add("write", self.sync)
+        self.kv_disk.trace_add("write", self.sync)
         self.ple_io.trace_add("write", self.sync)
         self.engine.trace_add("write", self.sync)
         self.scan()
@@ -295,42 +307,10 @@ class Launcher:
     def setup_window(self):
         r = self.root
         r.title(f"Test AI Lab {VERSION}")
-        if ICON.is_file():
+        if native.WINDOWS and ICON.is_file():
             r.iconbitmap(default=str(ICON))
             r.iconbitmap(str(ICON))
-        r.configure(bg="white")
-        scale = r.winfo_fpixels("1i") / 96
-        r.minsize(round(840 * scale), round(680 * scale))
-        r.geometry(f"{round(932 * scale)}x{round(724 * scale)}")
-        font = ("Segoe UI", 10)
-        r.option_add("*TCombobox*Listbox.font", font)
-        style = ttk.Style(r)
-        style.theme_use("clam")
-        style.configure(".", font=font, foreground=INK, background="white", bordercolor=EDGE)
-        style.configure("TLabel", background="white")
-        style.configure("Hint.TLabel", foreground=SOFT, font=("Segoe UI", 9))
-        style.configure("Bold.TLabel", font=("Segoe UI Semibold", 10))
-        style.configure("TNotebook.Tab", padding=(16, 6), font=("Segoe UI Semibold", 10))
-        style.map("TNotebook.Tab", background=[("selected", "#dcf4ea")], foreground=[("selected", ACCENT)])
-        style.configure("Treeview", rowheight=round(26*scale))
-        style.configure("TCheckbutton", padding=(0, 4), indicatorbackground="white", indicatormargin=6)
-        style.configure("Decode.TCheckbutton", padding=(0, 1), indicatormargin=4)
-        style.map("TCheckbutton", background=[("active", "white")],
-                  indicatorbackground=[("selected", ACCENT)], indicatorforeground=[("selected", "white")])
-        for kind in ("TCombobox", "TEntry"):
-            style.configure(kind, padding=6, lightcolor="white", darkcolor="white", arrowsize=14,
-                            fieldbackground="white", arrowcolor=SOFT)
-            style.map(kind, fieldbackground=[("disabled", "#f3f6f7"), ("readonly", "white")],
-                      foreground=[("disabled", "#7d8a94")], bordercolor=[("focus", ACCENT)])
-        style.configure("TButton", font=("Segoe UI Semibold", 10), padding=(12, 6), borderwidth=1,
-                        background="#f5f8f9", darkcolor=EDGE, lightcolor=EDGE, relief="flat")
-        style.map("TButton", background=[("active", "#e7eff0")])
-        for name, normal, hover in (("Run", ACCENT, "#064b41"), ("Stop", "#ac393e", "#8a242b")):
-            style.configure(name + ".TButton", foreground="white", background=normal,
-                            bordercolor=normal, darkcolor=normal, lightcolor=normal, padding=(17, 8))
-            style.map(name + ".TButton", background=[("disabled", "#819897"), ("active", hover)])
-        style.configure("Run.Horizontal.TProgressbar", background=ACCENT, troughcolor="#e5eeec",
-                        borderwidth=0, darkcolor=ACCENT, lightcolor=ACCENT)
+        style_window(r)
 
     def field(self, widget, state="normal"):
         self.inputs.append((widget, state))
@@ -339,29 +319,42 @@ class Launcher:
 
     def build(self):
         r = self.root
-        body = ttk.Frame(r, padding=(24, 10, 24, 10))
-        body.pack(fill="both", expand=True)
-        head = ttk.Frame(body)
-        head.pack(fill="x", pady=(0, 6))
-        logo = tk.Canvas(head, width=36, height=36, highlightthickness=0, bg="white")
-        logo.pack(side="left")
-        for y, color in [(20, "#064b41"), (13, "#108274"), (6, "#29ad91")]:
-            logo.create_polygon(2, y+5, 18, y-2, 34, y+5, 18, y+12, fill=color, outline="white")
-        ttk.Label(head, text="Test AI Lab", font=("Segoe UI Semibold", 18)).pack(side="left", padx=8)
-        ttk.Label(head, text=VERSION, style="Hint.TLabel").pack(side="left")
-        self.get_model = self.field(ttk.Button(head, text="Скачать модель…", command=self.download))
-        self.get_model.pack(side="left", padx=(18, 8))
-        self.manage = self.field(ttk.Button(head, text="Управление Basalt…", command=self.manage_engine))
-        self.manage.pack(side="left")
-        self.state_label = ttk.Label(head, textvariable=self.status, foreground=ACCENT, style="Bold.TLabel")
-        self.state_label.pack(side="right")
-        rail = ttk.Frame(body, height=4)
-        rail.pack(fill="x", pady=(0, 6))
+        self.nav = Navigation(self, VERSION, round(lab.memory()["total_mib"] / 1024))
+        self.nav.pack(side="left", fill="y")
+        workspace = ttk.Frame(r, style="Page.TFrame")
+        workspace.pack(fill="both", expand=True)
+        self.footer = ttk.Frame(workspace, padding=(20, 10))
+        self.footer.pack(side="bottom", fill="x")
+        rail = ttk.Frame(workspace, height=4)
+        rail.pack(side="bottom", fill="x")
         self.progress = ttk.Progressbar(rail, style="Run.Horizontal.TProgressbar")
         self.progress.place(relwidth=1, relheight=1)
-
-        paths = ttk.Frame(body)
-        paths.pack(fill="x")
+        self.viewport = Viewport(workspace)
+        self.viewport.pack(fill="both", expand=True)
+        body = self.viewport.page
+        header = ttk.Frame(body, style="Page.TFrame")
+        header.pack(fill="x", pady=(0, 12))
+        self.heading = ttk.Label(header, style="Title.TLabel")
+        self.heading.pack(side="left")
+        self.state_label = ttk.Label(header, textvariable=self.status, style="Caption.TLabel")
+        self.state_label.pack(side="right")
+        self.source = ttk.Frame(body, padding=(16, 12))
+        self.source.pack(fill="x", pady=(0, 12))
+        selector = ttk.Frame(self.source)
+        selector.pack(fill="x")
+        ttk.Label(selector, text="Модель", style="Bold.TLabel").pack(side="left", padx=(0, 12))
+        self.files = self.field(ttk.Combobox(selector, textvariable=self.model, width=20), "readonly")
+        self.files.bind("<<ComboboxSelected>>", self.select_model)
+        self.files.pack(side="left", fill="x", expand=True)
+        self.field(ttk.Button(selector, text="Открыть файл…", command=self.pick_model)).pack(side="left", padx=(8, 0))
+        self.field(ttk.Button(selector, text="Обновить", command=self.scan)).pack(side="left", padx=(8, 0))
+        location = ttk.Frame(self.source)
+        location.pack(fill="x", pady=(8, 0))
+        self.location_text = ttk.Label(location, style="Hint.TLabel", width=1)
+        self.location_text.pack(side="left", expand=True, fill="x")
+        self.paths_button = ttk.Button(location, text="Папки и движок  +", command=self.toggle_paths)
+        self.paths_button.pack(side="right")
+        paths = self.paths = ttk.Frame(self.source)
         paths.columnconfigure(1, weight=1)
         for i, (name, var) in enumerate((("Папка моделей", self.models), ("Движок Basalt", self.engine))):
             ttk.Label(paths, text=name).grid(row=i, column=0, sticky="w", padx=(0, 16))
@@ -374,44 +367,37 @@ class Launcher:
             self.field(entry).grid(row=i, column=1, sticky="ew", pady=4)
             self.field(ttk.Button(paths, text="Обзор…", command=lambda v=var: self.browse(v))).grid(
                 row=i, column=2, padx=(8, 0), sticky="ew")
-        ttk.Label(paths, text="Модель").grid(row=2, column=0, sticky="w")
-        self.files = self.field(ttk.Combobox(paths, textvariable=self.model), "readonly")
-        self.files.bind("<<ComboboxSelected>>", self.select_model)
-        self.files.grid(row=2, column=1, sticky="ew", pady=4)
-        self.field(ttk.Button(paths, text="Обновить", command=self.scan)).grid(
-            row=2, column=2, padx=(8, 0), sticky="ew")
-
-        main = body
-        self.tabs = ttk.Notebook(main)
-        self.tabs.pack(fill="both", expand=True, pady=(6, 6))
-        body = ttk.Frame(self.tabs, padding=(12, 8))
-        self.tabs.add(body, text="Модель и контекст")
+        self.tabs = ttk.Notebook(body, style="Workspace.TNotebook")
+        self.tabs.pack(fill="both", expand=True)
+        body = ttk.Frame(self.tabs, padding=(16, 12))
+        self.tabs.add(body, text="Запуск")
         cards = ttk.Frame(body)
+        ttk.Label(cards, text="Параметры запуска", style="Bold.TLabel").pack(side="left", padx=(0, 22))
         cards.pack(fill="x")
         self.manual_check = self.field(ttk.Checkbutton(cards, text="Указать параметры вручную",
                                                       variable=self.manual, command=self.switch_editor))
         self.manual_check.pack(side="left")
         self.preset = self.field(ttk.Button(cards, text="Из формы", command=self.fill_flags))
         self.help_button = self.field(ttk.Button(cards, text="Справка", command=self.show_help))
-        total = round(lab.memory()["total_mib"] / 1024)
-        ttk.Label(cards, text=f"ОЗУ   {total} ГБ", style="Hint.TLabel").pack(side="right")
+
         choices = self.choices = ttk.Frame(body)
         choices.pack(fill="x", pady=(3, 10))
         try:
             available = lab.gpu_list()
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             available = []
-            ttk.Label(choices, text=f"Ошибка nvidia-smi · {exc}", foreground="#ac393e").pack(side="left")
+            self.gpu_error = str(exc)
+            ttk.Label(choices, text="Не удалось опросить GPU. Проверьте драйвер в «Управление Basalt…».", foreground="#ac393e").pack(side="left")
         self.cards = available
         for i, card in enumerate(available[:2]):
             enabled = tk.BooleanVar(value=i == 0)
             self.gpu.append(enabled)
-            label = f"{i}   {card['name'].removeprefix('NVIDIA ')}   ·   {float(card['memory.total'])/1024:.0f} ГБ"
+            label = f"GPU {i}   {card['name'].removeprefix('NVIDIA ')}   ·   {float(card['memory.total'])/1024:.0f} ГБ"
             self.field(ttk.Checkbutton(choices, text=label, variable=enabled, command=self.sync)).pack(
                 side="left", expand=True, fill="x")
         settings = self.settings = ttk.Frame(body)
         settings.pack(fill="x")
-        self.mode_box = self.field(ttk.Combobox(settings, textvariable=self.mode, values=("Split", "Peer"),
+        self.mode_box = self.field(ttk.Combobox(settings, textvariable=self.mode, values=DUAL_MODES,
                                                width=12), "readonly")
         self.mode_box.bind("<<ComboboxSelected>>", self.sync)
         self.size_box = self.field(ttk.Combobox(settings, textvariable=self.context, values=SIZES, width=7))
@@ -422,15 +408,23 @@ class Launcher:
                                                 width=6), "readonly")
         for column, (name, box) in enumerate((("Режим GPU", self.mode_box), ("Контекст", self.size_box),
                                                 ("KV-кэш", self.kv_box), ("PLE-IO", self.ple_box))):
-            ttk.Label(settings, text=name).grid(row=0, column=2*column, padx=(0, 5))
-            box.grid(row=0, column=2*column+1, padx=(0, 10), sticky="ew")
-            settings.columnconfigure(2*column+1, weight=1)
+            ttk.Label(settings, text=name, style="Hint.TLabel").grid(row=0, column=column, sticky="w", pady=(0, 4))
+            box.grid(row=1, column=column, padx=(0, 14), sticky="ew")
+            settings.columnconfigure(column, weight=1)
         self.vision_box = self.field(ttk.Checkbutton(settings, text="Зрение", variable=self.vision,
                                                      command=self.sync))
-        self.vision_box.grid(row=0, column=8)
+        self.vision_box.grid(row=1, column=4)
+        cache = self.cache_row = ttk.Frame(settings)
+        cache.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(12, 0))
+        ttk.Label(cache, text="KV в VRAM, ячеек").pack(side="left")
+        self.field(ttk.Entry(cache, textvariable=self.kv_resident, width=9)).pack(side="left", padx=(6, 16))
+        ttk.Label(cache, text="Папка KV на диске (INT8)").pack(side="left")
+        self.field(ttk.Entry(cache, textvariable=self.kv_disk, width=16)).pack(
+            side="left", padx=6, fill="x", expand=True)
+        self.field(ttk.Button(cache, text="Обзор…", command=lambda: self.browse(self.kv_disk))).pack(side="left")
         self.editor = ttk.Frame(body)
         self.flags = self.field(tk.Text(self.editor, height=4, wrap="word", undo=True,
-                                        font=("Consolas", 10), bg="#f5f9fa", fg=INK, relief="flat",
+                                        font=(MONO, SIZE), bg="#f5f9fa", fg=INK, relief="flat",
                                         highlightthickness=1, highlightbackground=EDGE,
                                         highlightcolor=ACCENT, padx=8, pady=5))
         bar = ttk.Scrollbar(self.editor, command=self.flags.yview)
@@ -440,19 +434,31 @@ class Launcher:
         self.flags.bind("<<Modified>>", self.on_edit)
         self.flags.edit_modified(False)
         tests = self.tests = ttk.Frame(body)
-        tests.pack(fill="x", pady=(12, 5))
-        self.field(ttk.Checkbutton(tests, text="Запускать бенчмарк", variable=self.benchmark,
-                                   command=self.sync)).pack(side="left", padx=(0, 18))
+        tests.pack(fill="x", pady=(18, 12))
+        tasks = ttk.Frame(tests)
+        tasks.pack(fill="x")
+        ttk.Label(tasks, text="Сценарий", style="Bold.TLabel").pack(side="left", padx=(0, 16))
+        self.task_buttons = {}
+        for key, label in (("serve", "Локальный сервер"), ("probe", "Быстрая проверка"),
+                           ("bench", "Тест контекста")):
+            button = self.field(ttk.Radiobutton(tasks, text=label, value=key, variable=self.task,
+                                                command=self.select_task, style="Task.Toolbutton"))
+            button.pack(side="left", padx=(0, 3), expand=True, fill="x")
+            self.task_buttons[key] = button
+        tests = self.test_options = ttk.Frame(tests)
         self.adapt_help = AdaptationHelp(tests)
         self.adapt_help.pack(side="right", padx=(3, 0))
         self.adapt_box = self.field(ttk.Checkbutton(tests, text="Адаптация", variable=self.adapt_prompts))
         self.adapt_box.pack(side="right", padx=(12, 0))
-        self.suites = self.field(ttk.Combobox(tests, textvariable=self.suite, values=list(SUITES), width=12), "readonly")
-        self.suites.pack(side="left", fill="x", expand=True)
+        self.suites = self.field(ttk.Combobox(tests, textvariable=self.suite,
+                                 values=[k for k, v in SUITES.items() if v != "probe"], width=12), "readonly")
+        self.probe_text = ttk.Label(tests, text="Короткий запрос и проверка изображения при включённом зрении.",
+                                    style="Hint.TLabel")
         self.suites.bind("<<ComboboxSelected>>", self.sync)
         self.bench_help = self.field(ttk.Button(tests, text="Как установить…", command=self.show_benchmark_help))
         self.bench_link = self.field(ttk.Button(tests, text="GitHub ↗", command=lambda: webbrowser.open(lab.BENCH_URL)))
-        ttk.Label(body, textvariable=self.summary, style="Hint.TLabel").pack(anchor="w")
+        ttk.Separator(body).pack(fill="x", pady=(0, 10))
+        ttk.Label(body, textvariable=self.summary, wraplength=round(650 * body.winfo_fpixels("1i") / 96)).pack(anchor="w")
         self.compat_label = ttk.Label(body, style="Hint.TLabel", wraplength=round(664 * body.winfo_fpixels("1i") / 96))
         self.compat_label.pack(anchor="w", pady=(1, 8))
 
@@ -460,12 +466,11 @@ class Launcher:
         self.compare = Comparison(self.tabs, OUTPUT)
         self.tabs.add(self.decode, text="Decode Benchmark")
         self.tabs.add(self.compare, text="Сравнение")
-        self.tabs.bind("<<NotebookTabChanged>>", self.sync)
-        body = main
-        footer = ttk.Frame(body)
-        footer.pack(side="bottom", fill="x", pady=(0, 0))
-        self.output = ttk.Button(footer, text="Результаты", command=self.open_folder)
-        self.output.pack(side="left")
+        self.tabs.bind("<<NotebookTabChanged>>", self.change_page)
+        self.change_page()
+        footer = self.footer
+        self.log_button = ttk.Button(footer, text="Журнал  +", command=self.toggle_log)
+        self.log_button.pack(side="left")
         self.browser = ttk.Button(footer, text="Открыть Basalt", state="disabled",
                                   command=lambda: webbrowser.open(self.server_url))
         self.browser.pack(side="left", padx=8)
@@ -473,15 +478,64 @@ class Launcher:
         self.save_button.pack(side="left")
         self.action = ttk.Button(footer, style="Run.TButton", command=self.toggle)
         self.action.pack(side="right")
-        panel = tk.Frame(body, bg="#14262e", padx=12, pady=9)
-        panel.pack(fill="both", expand=True, pady=(0, 6))
-        self.log = tk.Text(panel, height=2, wrap="word", font=("Consolas", 10), bg="#14262e",
+        panel = self.panel = tk.Frame(workspace, bg="#14262e", padx=12, pady=9)
+        self.log = tk.Text(panel, height=5, width=1, wrap="word", font=(MONO, SIZE), bg="#14262e",
                            fg="#d0e6e2", relief="flat", highlightthickness=0, state="disabled")
         scroll = ttk.Scrollbar(panel, command=self.log.yview)
         scroll.pack(side="right", fill="y")
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(fill="both", expand=True)
+        if hasattr(self, "gpu_error"):
+            self.write("nvidia-smi · " + self.gpu_error)
+        r.bind("<Control-o>", lambda _: self.pick_model() if not self.proc else None)
+        r.bind("<Control-s>", lambda _: self.save_button.invoke())
+        r.bind("<F5>", lambda _: self.scan() if not self.proc else None)
+        r.bind("<Control-l>", lambda _: self.toggle_log())
 
+
+    def change_page(self, *_):
+        index = self.tabs.index("current")
+        self.nav.select(index)
+        self.heading.configure(text=("Запуск модели", "Скорость генерации", "Сравнение серий")[index])
+        if index == 2:
+            self.source.pack_forget()
+        else:
+            self.source.pack(fill="x", pady=(0, 12), before=self.tabs)
+        self.viewport.yview_moveto(0)
+        if hasattr(self, "action"):
+            self.sync()
+
+    def toggle_paths(self):
+        if self.paths.winfo_manager():
+            self.paths.pack_forget()
+            self.paths_button.configure(text="Папки и движок  +")
+        else:
+            self.paths.pack(fill="x", pady=(8, 0))
+            self.paths_button.configure(text="Папки и движок  −")
+
+    def toggle_log(self):
+        if self.panel.winfo_manager():
+            self.panel.pack_forget()
+            self.log_button.configure(text="Журнал  +")
+        else:
+            self.panel.pack(side="bottom", fill="x", before=self.viewport)
+            self.log_button.configure(text="Журнал  −")
+            self.log.see("end")
+
+    def pick_model(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Открыть модель",
+                                         filetypes=[("Basalt", "*.basalt")])
+        if not path:
+            return
+        file = Path(path)
+        base = Path(self.models.get())
+        self.models.set(str(base if self.models.get() and file.is_relative_to(base) else file.parent))
+        self.scan()
+        for label, name in self.model_paths.items():
+            if Path(self.models.get()) / name == file:
+                self.model.set(label)
+                self.select_model()
+                break
 
     def write(self, text, clear=False):
         self.log.configure(state="normal")
@@ -502,7 +556,7 @@ class Launcher:
         for folder in folders:
             candidates.update(sibling_engines(folder / "basalt"))
         for path in [self.engine.get(), self.engine_settings.get("active")]:
-            if path and (Path(path) / "bin/basalt.exe").is_file():
+            if path and (Path(path) / native.BINARY).is_file():
                 candidates.add(path)
         return sorted(candidates, key=lambda p: (em.version_key(compatibility.folder_version(p)), p), reverse=True)
 
@@ -602,6 +656,8 @@ class Launcher:
             version = compatibility.folder_version(self.engine.get())
             defaults = compatibility.check(model, version, sum(v.get() for v in self.gpu), self.dual.lower())
             self.kv.set(profile.get("kv", defaults.formats[0]))
+            self.kv_resident.set(profile.get("kv_resident", ""))
+            self.kv_disk.set(profile.get("kv_disk", ""))
             self.decode.restore(profile.get("decode"), defaults.formats[0])
             ple = profile.get("ple_io")
             self.ple_io.set(ple if ple in manual_args.PLE_MODES else "direct")
@@ -643,7 +699,8 @@ class Launcher:
 
     def fill_flags(self):
         gpu = [str(i) for i, var in enumerate(self.gpu) if var.get()] or ["0"]
-        mode = " --gpu-mode " + self.mode.get().lower() if len(gpu) == 2 else ""
+        selected = self.dual.lower() if len(gpu) == 2 else None
+        mode = " --gpu-mode " + selected if selected else ""
         model = Path(self.models.get()) / self.model_paths.get(self.model.get(), "")
         ple = f" --ple-io {self.ple_io.get()}" if ple_available(model) else ""
         vision = lab.vision_target(model, ",".join(gpu), self.vision.get())
@@ -651,14 +708,25 @@ class Launcher:
             window = context_size(self.context.get()) * 1024
         except ValueError:
             window = 8192
-        defaults = lab.launch_defaults(compatibility.identify(model), compatibility.folder_version(self.engine.get()))
-        lines = [" ".join(f"--{key}" if value is True else f"--{key} {value}" for key, value in group.items())
+        defaults = lab.launch_defaults(compatibility.identify(model), compatibility.folder_version(self.engine.get()),
+                                       selected)
+        defaults[1].update(self.form_cache(selected))
+        lines = [" ".join(f'"{arg}"' if re.search(r"\s|'", arg) else arg for arg in lab.engine_args(group))
                  for group in defaults]
         text = (f"--gpu {','.join(gpu)}{mode} --max-context {window} --kv {self.kv.get()}{ple} --vision {vision}\n"
                 + "\n".join(lines))
         self.flags.delete("1.0", "end")
         self.flags.insert("1.0", text)
         self.flags.focus_set()
+
+    def select_task(self):
+        task = self.task.get()
+        self.benchmark.set(task != "serve")
+        if task == "probe":
+            self.suite.set("Быстрая проверка запуска")
+        elif task == "bench" and SUITES[self.suite.get()] == "probe":
+            self.suite.set(next(iter(SUITES)))
+        self.sync()
 
     def switch_editor(self):
         if self.manual.get():
@@ -692,7 +760,7 @@ class Launcher:
                 if revision:
                     title += " · " + revision
         dialog.title(title)
-        box = ScrolledText(dialog, width=92, height=32, wrap="word", font=("Consolas", 10), padx=12, pady=12)
+        box = ScrolledText(dialog, width=92, height=32, wrap="word", font=(MONO, SIZE), padx=12, pady=12)
         box.pack(expand=True, fill="both")
         box.insert("end", "Введите параметры после basalt serve. Модель и конфигурацию подставляет окно.\n"
                    "Кнопка «Из формы» заменяет текст текущими настройками обычного режима.\n"
@@ -704,7 +772,7 @@ class Launcher:
         if guide:
             box.insert("end", guide + "\n\n")
         directory = engine / "docs/configuration"
-        for name in ("index.md", "sampling.md", "diagnostics.md"):
+        for name in ("index.md", "gpus.md", "placement.md", "sampling.md", "diagnostics.md"):
             path = directory / name
             if path.is_file():
                 box.insert("end", path.read_text(encoding="utf-8", errors="replace") + "\n")
@@ -722,30 +790,58 @@ class Launcher:
     def is_decode(self):
         return self.tabs.select() == str(self.decode)
 
+    def form_cache(self, mode):
+        return lab.cache_settings(mode, self.kv_resident.get().strip() or None, self.kv_disk.get().strip() or None)
+
     def sync(self, *_):
         if self.proc or self.restoring:
             return
         count = sum(x.get() for x in self.gpu)
-        if self.mode.get() in ("Split", "Peer"):
+        if self.mode.get() in DUAL_MODES:
             self.dual = self.mode.get()
         self.mode.set(self.dual if count == 2 else "Одна карта" if count else "—")
-        self.mode_box.configure(state="readonly" if count == 2 else "disabled")
         filename = self.model_paths.get(self.model.get(), "")
         model_path = Path(self.models.get()) / filename if filename else ""
         model = compatibility.identify(model_path)
         version = compatibility.folder_version(self.engine.get())
+        engine_ok = bool(self.engine.get()) and (Path(self.engine.get()) / native.BINARY).is_file()
+        engine_name = f"Basalt {version}" if engine_ok else "Движок не выбран"
+        if engine_ok and version == "unknown":
+            engine_name = Path(self.engine.get()).name
+        self.location_text.configure(text=f"{engine_name}     /     Моделей в папке: {len(self.model_paths)}     /     {self.models.get()}")
+        tensor = version == "0.11.0" and model.family in (compatibility.Q4, compatibility.MISTRAL)
+        self.mode_box.configure(state="readonly" if count == 2 else "disabled",
+                                values=DUAL_MODES if tensor else DUAL_MODES[:2])
+        cache = self.form_cache(self.mode.get().lower())
+        if cache or (version == "0.11.0" and model.family in (compatibility.Q4, compatibility.FN)):
+            self.cache_row.grid()
+        else:
+            self.cache_row.grid_remove()
         has_ple = ple_available(model_path)
         self.ple_box.configure(state="readonly" if has_ple else "disabled")
         peer = count == 2 and self.mode.get() == "Peer"
         testing = self.benchmark.get()
-        self.suites.configure(state="readonly" if testing else "disabled")
+        probe = testing and SUITES[self.suite.get()] == "probe"
+        self.task.set("probe" if probe else "bench" if testing else "serve")
+        if testing:
+            if probe:
+                self.suites.pack_forget()
+                self.probe_text.pack(side="left", fill="x", expand=True)
+            else:
+                self.probe_text.pack_forget()
+                self.suites.pack(side="left", fill="x", expand=True)
+            self.test_options.pack(fill="x", pady=(8, 0))
+        else:
+            self.test_options.pack_forget()
+        self.suites.configure(state="readonly" if testing and not probe else "disabled")
         good = bool(self.model_paths and count and not self.scan_timer)
         try:
             window = context_size(self.context.get()) * 1024
-            target = lab.vision_target(model_path, "0", self.vision.get())
+            selected = [card for card, enabled in zip(self.cards, self.gpu) if enabled.get()]
+            target = lab.vision_target(model_path, ",".join(c["index"] for c in selected), self.vision.get())
             self.vision_box.configure(state="disabled" if model.text_only and not self.vision.get() else "normal")
             check = compatibility.check(model, version, count, self.mode.get().lower(), self.kv.get(), window,
-                                        vision=target)
+                                        lab.engine_args(cache), vision=target, cards=selected)
             self.kv_box.configure(values=check.formats)
             tokens = f"{window:,}".replace(",", " ")
             hint = "После теста сервер остановится" if testing else "Локальный сервер  ·  http://127.0.0.1:8080"
@@ -755,6 +851,8 @@ class Launcher:
                 hint += "   ·   Только текст"
             elif target == "dynamic":
                 hint += "   ·   Зрение: dynamic"
+            if "no-prompt-split" in cache:
+                hint += "   ·   --no-prompt-split"
             self.summary.set(f"{tokens} токенов     /     {hint}" if count else "Выберите видеокарту.")
         except ValueError as exc:
             self.summary.set(str(exc))
@@ -766,7 +864,8 @@ class Launcher:
                 opts = manual_args.parse(self.flags.get("1.0", "end-1c"))
                 devices = manual_args.devices(opts, self.cards)
                 check = compatibility.check(model, version, len(devices.split(",")), opts.gpu_mode,
-                                            opts.kv, opts.max_context, opts.extra, vision=opts.vision, ple_io=opts.ple_io)
+                                            opts.kv, opts.max_context, opts.extra, vision=opts.vision, ple_io=opts.ple_io,
+                                            cards=[self.cards[int(i)] for i in devices.split(",")])
                 if opts.vision not in ("off", "dynamic") and model.family == compatibility.INK:
                     raise ValueError("Для Inkling укажите --vision dynamic или --vision off.")
                 peer = opts.gpu_mode == "peer" and devices.count(",") == 1
@@ -808,8 +907,14 @@ class Launcher:
         if self.is_decode():
             good = self.decode.refresh() and not self.scan_timer
             action = "Запустить серию"
-        if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
+        if not engine_ok:
             action = "Выбрать движок…"
+            if not filename or not self.engine.get() or not self.cards:
+                good = True
+                self.summary.set("Сначала установите Basalt или выберите папку готовой сборки.")
+        elif not filename:
+            action, good = "Открыть модель…", True
+            self.summary.set("Выберите файл .basalt или скачайте модель из библиотеки.")
         if self.tabs.select() == str(self.compare):
             action, good = "К настройкам Decode", True
         self.action.configure(text=action,
@@ -820,7 +925,8 @@ class Launcher:
     def options(self):
         return dict(models=self.models.get(), engine=self.engine.get(), file=self.model_paths.get(self.model.get(), ""),
                     gpu=[i for i, v in enumerate(self.gpu) if v.get()],
-                    mode=self.mode.get() if self.mode.get() in ("Split", "Peer") else self.dual,
+                    mode=self.mode.get() if self.mode.get() in DUAL_MODES else self.dual,
+                    kv_resident=self.kv_resident.get().strip(), kv_disk=self.kv_disk.get().strip(),
                     context=self.context.get(), kv=self.kv.get(), ple_io=self.ple_io.get(), vision=self.vision.get(),
                     benchmark=self.benchmark.get(), suite=self.suite.get(), adapt_prompts=self.adapt_prompts.get(),
                     manual=self.manual.get(), flags=self.flags.get("1.0", "end-1c").strip(),
@@ -828,7 +934,7 @@ class Launcher:
 
     def open_folder(self):
         try:
-            os.startfile(self.folder)
+            native.open_folder(self.folder)
         except OSError as exc:
             messagebox.showerror("Результаты", str(exc), parent=self.root)
 
@@ -839,8 +945,11 @@ class Launcher:
         if self.tabs.select() == str(self.compare):
             self.tabs.select(self.decode)
             return
-        if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
+        if not (Path(self.engine.get()) / native.BINARY).is_file():
             self.manage_engine(True)
+            return
+        if not self.current_key:
+            self.pick_model()
             return
         settings = self.options()
         try:
@@ -848,14 +957,18 @@ class Launcher:
                 return
             cmd = command(settings, OUTPUT, decode=self.is_decode())
             self.proc = subprocess.Popen(cmd, cwd=lab.ROOT, env=dict(os.environ, TEST_AI_LAB_GUI="1"),
-                                         creationflags=subprocess.CREATE_NO_WINDOW,
+                                         creationflags=native.NO_WINDOW,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
         except (ValueError, OSError) as exc:
+            if not self.panel.winfo_manager():
+                self.toggle_log()
             self.write(f"Ошибка запуска · {exc}")
             self.status.set("Проверьте параметры")
             return
         self.running_decode = self.is_decode()
+        if not self.panel.winfo_manager():
+            self.toggle_log()
         self.write("Запуск Basalt…", clear=True)
         self.save_profile()
         self.folder = OUTPUT
@@ -938,6 +1051,8 @@ class Launcher:
         else:
             text = "Сервер завершил работу"
         self.status.set(text)
+        if code and not self.stopping and not self.panel.winfo_manager():
+            self.toggle_log()
         self.write(text)
         for widget, state in self.inputs:
             widget.configure(state=state)
@@ -961,7 +1076,7 @@ class Launcher:
         self.action.configure(state="disabled")
         self.browser.configure(state="disabled")
         self.status.set("Остановка…")
-        # Only the launcher we own. Closing its Windows job also tears down the GPU workers.
+        # The worker owns a Windows job or a Linux process group.
         if self.proc.poll() is None:
             self.proc.terminate()
 
@@ -980,9 +1095,9 @@ class Launcher:
 
 
 def main():
-    # Give this launcher its own taskbar group before Tk creates any windows.
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    if native.WINDOWS:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
     window = tk.Tk()
     app = Launcher(window)
     if not PREFS.exists() and not ENGINE_SETTINGS.exists():

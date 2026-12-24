@@ -15,6 +15,7 @@ import tempfile
 import time
 import zlib
 import manual_args
+import decode_benchmark as decode
 from engine_env import engine_env
 import compatibility
 from compatibility import KV_FORMATS
@@ -48,15 +49,15 @@ def benchmark_help():
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=["plan", "probe", "bench", "all", "serve", "test"], nargs="?", default="plan",
+    p.add_argument("stage", choices=["plan", "probe", "bench", "all", "serve", "test", "decode"], nargs="?", default="plan",
                    help="test — один бенчмарк без предварительного probe")
     p.add_argument("--models", type=Path, default=DEFAULT_MODELS)
     p.add_argument("--engine", type=Path, default=DEFAULT_ENGINE)
     p.add_argument("--out", type=Path, default=ROOT / "results")
     p.add_argument("--model", default=DEFAULT_MODEL, help="имя файла, с расширением или без, либо all")
     p.add_argument("--mode", nargs="+", choices=MODES)
-    p.add_argument("--vision", choices=["off", "on"], nargs="+", default=["off", "on"])
-    p.add_argument("--kv", type=str.lower, choices=KV_FORMATS, help="формат KV-кэша (Gemma 4 — fp16, остальные — int8)")
+    p.add_argument("--vision", choices=["off", "on"], nargs="+")
+    p.add_argument("--kv", type=str.lower, choices=KV_FORMATS, help="формат KV-кэша (по умолчанию зависит от модели)")
     p.add_argument("--ple-io", type=str.lower, choices=manual_args.PLE_MODES, help="чтение таблицы PLE с SSD или из ОЗУ")
     p.add_argument("--ram", type=int, help="проверить объём установленной ОЗУ в ГиБ")
     p.add_argument("--max-k", type=int, default=1024)
@@ -69,7 +70,16 @@ def parse_args():
     p.add_argument("--timeout", type=int, default=3600, help="секунд на запрос")
     p.add_argument("--port", type=int, default=0, help="0 = свободный порт, для serve по умолчанию 8080")
     p.add_argument("--manual-args", help="флаги basalt serve для одной модели")
+    p.add_argument("--decode-settings", help="параметры серии Decode в виде JSON")
     args = p.parse_args()
+    if args.stage == "decode":
+        if (args.manual_args is not None or args.mode or args.contexts or args.kv or args.ple_io
+                or args.cases or args.vision or not args.adapt_prompts or args.max_k != 1024):
+            p.error("Для серии Decode используйте --decode-settings вместо параметров одиночного запуска.")
+        args.decode_settings = json.loads(args.decode_settings or "{}")
+    elif args.decode_settings:
+        p.error("--decode-settings доступен только для decode.")
+    args.vision = args.vision or ["off", "on"]
     args.manual = manual_args.parse(args.manual_args) if args.manual_args is not None else None
     if args.manual:
         if args.stage not in ("serve", "test", "probe"):
@@ -144,24 +154,36 @@ def configure_peer(cfg, version, devices, extra=()):
 
 
 def vision_target(model, gpu, enabled):
-    """Inkling and multimodal Gemma packs encode images inside the engine."""
+    """Use the embedded encoder where required, otherwise the last selected GPU."""
     if not enabled:
         return "off"
-    if compatibility.identify(model).family in (compatibility.INK, compatibility.GEMMA):
+    if compatibility.identify(model).family in compatibility.DYNAMIC_VISION:
         return "dynamic"
     return gpu.split(",")[-1]
 
 
+def launch_defaults(model, version):
+    entry = {"max-running": 1, "reasoning-effort": "none", "fit-max-tokens": True}
+    if version == "0.10.0" and model.family == "ERNIE":
+        del entry["max-running"]
+    settings = {"ram-reserve-mib": 1024}
+    if model.family not in (compatibility.MUSE, compatibility.MISTRAL) and (
+            version != "0.10.0" or model.family in (compatibility.Q4, compatibility.FN)):
+        settings["resident-experts"] = True
+    return entry, settings
+
+
 def configuration(model, mode, vision, k, port, kv=None, version=None, ple_io=None):
     gpu = MODES[mode]
+    pack = compatibility.identify(model)
     if kv is None:
-        kv = compatibility.identify(model).default_kv
+        kv = pack.default_kv
+    defaults, settings = launch_defaults(pack, version)
     entry = {"model": str(model), "alias": model.stem, "gpu": gpu, "kv": kv,
-             "max-context": k * 1024, "reasoning-effort": "none", "fit-max-tokens": True,
-             "max-running": 1, "vision": vision_target(model, gpu, vision == "on")}
+             "max-context": k * 1024, **defaults, "vision": vision_target(model, gpu, vision == "on")}
     if "," in gpu:
         entry["gpu-mode"] = mode
-    cfg = {"version": 2, "models": [entry], "engine": {"resident-experts": True, "ram-reserve-mib": 1024},
+    cfg = {"version": 2, "models": [entry], "engine": settings,
             "server": {"host": HOST, "port": port, "open": False}}
     if ple_io:
         cfg["engine"]["ple-io"] = ple_io
@@ -269,6 +291,9 @@ def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
     desired = opts.port if opts and opts.port is not None else args.port or (8080 if stage == "serve" else 0)
     port = available_port(desired, host)
     cfg = config_for(args, spec, port, devices)
+    if stage == "decode":
+        args.series.config.apply(cfg)
+        max_tokens = max(case.output for case in args.series.cases)
     row["version"] = args.version
     row["kv"] = cfg["models"][0].get("kv")
     row["ple_io"] = cfg.get("engine", {}).get("ple-io")
@@ -286,7 +311,7 @@ def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
         save(folder / "arguments.json", {"serve": opts.extra, "max_tokens": opts.max_tokens})
     save(folder / "config.json", cfg)
     save(folder / "hardware.json", {"cards": cards, "memory": memory()})
-    gui_event("starting", folder=str(folder))
+    gui_event("starting", folder=str(args.out if stage == "decode" else folder))
     url = f"http://{HOST if host == '0.0.0.0' else host}:{port}"
     start = time.monotonic()
     step = "start"
@@ -334,7 +359,13 @@ def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
             if stage == "serve":
                 return serve_until_exit(proc, url)
             gui_event("testing")
-            if stage == "probe":
+            if stage == "decode":
+                step = "decode"
+                previous = args.series.failed
+                args.series.run(url, row, folder, placement, initial, args.timeout)
+                if args.series.failed != previous:
+                    row["status"] = "partial"
+            elif stage == "probe":
                 step = "text"
                 row["text"] = probe(url, alias, False, folder, args.timeout, temperature, max_tokens)
                 record(folder, "text", api(url, "/metrics", timeout=10), placement)
@@ -351,7 +382,8 @@ def execute(args, stage, run_dir, spec, cards, ram, *, single=False):
                 step = "benchmark"
                 benchmark(args, url, row, folder, placement)
             step = "shutdown"
-            row["status"] = "ok"
+            if row["status"] == "running":
+                row["status"] = "ok"
     except Exception as exc:
         row.update(status=step + "_error", error=f"{type(exc).__name__}: {exc}")
         print(row["error"][-900:], flush=True)
@@ -448,7 +480,7 @@ def main():
         print(f"GPU {c['index']}  {c['name']}  {c['memory.total']} МиБ")
     if args.ram is not None and ram != args.ram:
         raise ValueError(f"Ожидалось {args.ram} ГБ, обнаружено {ram} ГБ. Запуск отменён.")
-    if ram not in (32, 64) and args.ram is None and args.stage not in ("plan", "serve"):
+    if ram not in (32, 64) and args.ram is None and args.stage not in ("plan", "serve", "decode"):
         raise ValueError(f"Вне серии 32/64 ГБ. Для отдельной серии укажите --ram {ram}.")
     binary = args.engine / "bin/basalt.exe"
     if not binary.is_file():
@@ -476,9 +508,13 @@ def main():
     specs = list(product(models, modes, dict.fromkeys(args.vision), contexts))
     if args.stage in ("serve", "test") and len(specs) != 1:
         raise ValueError("Укажите один --mode, --vision и --contexts для выбранного действия.")
-    specs = compatible_specs(args, specs, cards)
-    print("Контекст, K:", *contexts, "\nМодели:", *(m.stem for m in models))
-    print(f"{ram} ГБ | {', '.join(modes)} | vision {', '.join(args.vision)} | комбинаций: {len(specs)}")
+    if args.stage == "decode":
+        if len(models) != 1:
+            raise ValueError("Для серии Decode выберите один файл модели.")
+    else:
+        specs = compatible_specs(args, specs, cards)
+        print("Контекст, K:", *contexts, "\nМодели:", *(m.stem for m in models))
+        print(f"{ram} ГБ | {', '.join(modes)} | vision {', '.join(args.vision)} | комбинаций: {len(specs)}")
     if args.stage == "plan":
         return 0
     import msvcrt
@@ -489,6 +525,8 @@ def main():
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise ValueError("Уже идёт запуск Test AI Lab. Дождитесь его окончания.") from exc
+        if args.stage == "decode":
+            return run_decode(args, models[0], cards, ram)
         gui = os.environ.get("TEST_AI_LAB_GUI") == "1"
         if args.manual or (gui and len(specs) == 1 and args.stage in ("serve", "probe", "test")):
             stage = "bench" if args.stage == "test" else args.stage
@@ -503,6 +541,33 @@ def main():
                 update(args.out)
             return int(bool(row and row["status"] != "ok"))
         return run_stages(args, specs, cards, ram)
+
+
+def run_decode(args, model, cards, ram):
+    schedule = decode.plan(args.decode_settings, model, args.version, len(cards))
+    print(schedule.headline(), flush=True)
+    for msg in schedule.warnings + schedule.skipped:
+        print(msg, flush=True)
+    if not schedule.groups:
+        raise ValueError("Нет совместимых сочетаний Decode.")
+    args.out = args.out / datetime.now().strftime("Decode_%Y%m%d-%H%M%S-%f")
+    args.out.mkdir(parents=True)
+    save(args.out / "plan.json", dict(model=str(model), engine=str(args.engine), version=args.version,
+         ram=ram, settings=args.decode_settings, skipped=schedule.skipped, warnings=schedule.warnings))
+    series = args.series = decode.Series(args.out, schedule, gui_event)
+    gui_event("decode_start", folder=str(args.out), total=schedule.measurements)
+    failed = False
+    for index, (config, cases) in enumerate(schedule.groups.items(), 1):
+        series.begin(index, config, cases)
+        args.kv = config.kv
+        spec = (model, config.mode, "off", config.window // 1024)
+        folder = args.out / f"run-{index:04}"
+        row = execute(args, "decode", folder, spec, cards, ram, single=True)
+        failed |= row["status"] != "ok"
+        while series.cases:
+            series.publish(row, [dict(status="error", error=row.get("error", row["status"]))])
+    print(f"Неполных строк · {series.failed}. Результаты · {args.out}", flush=True)
+    return int(failed)
 
 
 def run_stages(args, specs, cards, ram):

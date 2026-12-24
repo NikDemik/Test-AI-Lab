@@ -15,7 +15,9 @@ BASE = Path(sys.base_prefix)
 DIST = ROOT / "dist"
 NAME = f"Test-AI-Lab-Windows-v{VERSION}"
 FILES = ("launcher.py", "download_dialog.py", "downloads.py", "lab.py", "compatibility.py",
-         "manual_args.py", "manual-parameters-0.8.0.txt", "placement.py", "reports.py", "prompts.py", "benchmark_log.py",
+         "decode_benchmark.py", "decode_ui.py",
+         "manual_args.py", "manual-parameters-0.8.0.txt", "manual-parameters-0.10.0.txt",
+         "placement.py", "reports.py", "prompts.py", "benchmark_log.py",
          "basalt_host.py", "engine_env.py", "engine_manager.py", "engine_dialog.py", "benchmark_results.py",
          "test-ai-lab.ico", "README.md", "LICENSE", "Test AI Lab.cmd",
          "manual-tests/run.cmd", "manual-tests/32GB.cmd", "manual-tests/64GB.cmd")

@@ -93,6 +93,7 @@ def releases():
 
 # Official GitHub asset metadata for manual ZIP import if the API is unreachable.
 KNOWN_RELEASES = (
+    Release("0.10.0", 98286673, "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6"),
     Release("0.8.0", 91517185, "2fdcc6b2a0644152b075539fbabb11671398afb20a45163283024eed8b5a26bd"),
     Release("0.7.3", 81687865, "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb"),
 )

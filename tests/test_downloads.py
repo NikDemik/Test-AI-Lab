@@ -22,7 +22,9 @@ class DownloadTests(unittest.TestCase):
         root.withdraw()
         with patch.object(tk.Toplevel, "deiconify"), patch.object(tk.Toplevel, "grab_set"):
             dialog = DownloadDialog(root, self.base, None)
-        self.assertEqual(len(CATALOG), 5)
+        self.assertEqual(len(CATALOG), 7)
+        self.assertEqual(CATALOG["Muse Glimmer 1.5 30B"][0].size, 19307681408)
+        self.assertEqual(CATALOG["Mistral 5 Nano"][0].size, 59214119810)
         self.assertEqual([p.variant for p in CATALOG["Gemma 4"]],
                          ["12B · F8", "26B A4B · NVFP4-F8", "31B · NVFP4-F8"])
         self.assertEqual(len(CATALOG["Qwen3.8 Flash Next"]), 11)
@@ -46,7 +48,7 @@ class DownloadTests(unittest.TestCase):
                     dialog.open_source()
                     show.assert_called_once_with(pack.page(pack.name))
                 urls.add(pack.url)
-        self.assertEqual(len(urls), 18)
+        self.assertEqual(len(urls), 20)
         dialog.pack.partial(self.base).write_bytes(b"partial")
         dialog.refresh()
         self.assertEqual(dialog.action["text"], "Продолжить")

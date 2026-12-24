@@ -35,6 +35,11 @@ class Pack:
         return f"{AUTHOR}/{self.repo}"
 
     def page(self, filename):
+        if filename == "LICENSE":
+            if self.repo == "Muse-Glimmer-1.5-Basalt":
+                return "https://www.apache.org/licenses/LICENSE-2.0"
+            if self.repo == "Mistral-5-Nano-Basalt":
+                return "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md"
         return f"{self.source}/blob/{self.revision}/{filename}"
 
     @property
@@ -88,6 +93,14 @@ CATALOG = {
     "Inkling 2 Mini": packs("Inkling-2-Mini-Basalt", "c6ce792ccd1c7a6e7732e08e346189699e5dd4c9", (
         ("NVFP4-MX8", "Inkling-2-Mini-NVFP4-MX8.basalt", 19606374189,
          "28ec70723feaa037942a02f55b9d5e898276f3e62a3b1fa083745f932a041b99"),
+    )),
+    "Muse Glimmer 1.5 30B": packs("Muse-Glimmer-1.5-Basalt", "cc9927ff66a17699b784c3840ca2537e61a841d3", (
+        ("NVFP4", "Muse-Glimmer-1.5-30B-NVFP4.basalt", 19307681408,
+         "81e22de281e86879333edc91f5a0b1c9e0bbd98c58f9a6da013921260cab385e"),
+    )),
+    "Mistral 5 Nano": packs("Mistral-5-Nano-Basalt", "3a5683425369909fd2b9cb48fb8793567c6e156b", (
+        ("MXFP4", "Mistral-5-Nano-Preview-MXFP4.basalt", 59214119810,
+         "a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200"),
     )),
     "Gemma 4": packs("Gemma-4-Basalt", "cb6c5e5d400c0a0640bc64974449ac3cb367bb8e", (
         ("F8", "Gemma-4-12B-it-F8.basalt", 14386134288,

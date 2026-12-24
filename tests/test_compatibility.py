@@ -66,11 +66,14 @@ class CompatibilityTests(unittest.TestCase):
         path = self.base / "Qwen4-35B-A3B-MXFP8.basalt"
         write_pack(path, {"name": "Qwen4-35B-A3B", "checkpoint": {"experts": {"format": "mxfp8"}}})
         flags = "--gpu 0,1 --gpu-mode peer --kv nvfp4 --vision 1 --resident-budget-gib 10"
-        args = SimpleNamespace(manual=manual_args.parse(flags), version="0.8.0")
-        spec = (path, "peer", "on", 8)
-        self.assertEqual(lab.compatible_specs(args, [spec], self.cards), [spec])
-        self.assertEqual(args.manual.extra, ["--resident-budget-gib", "10"])
-        self.assertNotIn("peer-exclusive", lab.config_for(args, spec, 8080, "0,1").get("engine", {}))
+        for version in ("0.7.3", "0.8.0", "0.10.0"):
+            self.assertTrue(c.check(mx, version, 2, "split").error)
+            args = SimpleNamespace(manual=manual_args.parse(flags), version=version)
+            spec = (path, "peer", "on", 8)
+            self.assertEqual(lab.compatible_specs(args, [spec], self.cards), [spec])
+            self.assertEqual(args.manual.extra, ["--resident-budget-gib", "10"])
+            cfg = lab.config_for(args, spec, 8080, "0,1")
+            self.assertEqual("peer-exclusive" in cfg.get("engine", {}), version == "0.7.3")
         write_pack(self.path, {"name": "Qwen4-35B-A3B-STQ", "stq": {"n_layers": 40},
                                "checkpoint": {"experts": {"format": "nvfp4"}}})
         stq = c.identify(self.path)
@@ -123,6 +126,16 @@ class CompatibilityTests(unittest.TestCase):
                 model = c.identify(path)
                 self.assertTrue(model.family, label)
                 self.assertEqual(model.quant, pack.quant)
+                if model.family in (c.MUSE, c.MISTRAL):
+                    self.assertTrue(c.check(model, "0.8.0", 1, None).error)
+                    for mode, devices in lab.MODES.items():
+                        result = c.check(model, "0.10.0", len(devices.split(",")), mode, model.default_kv)
+                        self.assertEqual(bool(result.error), mode == ("peer" if model.family == c.MUSE else "split"))
+                        cfg = lab.configuration(path, mode, "on", 32, 8080, version="0.10.0")
+                        self.assertEqual(cfg["models"][0]["vision"], "dynamic")
+                        self.assertEqual(cfg["models"][0]["kv"], "fp16" if model.family == c.MUSE else "fp8")
+                        self.assertEqual(cfg["engine"], {"ram-reserve-mib": 1024})
+                    continue
                 if label == "Gemma 4":
                     self.assertEqual(model.family, c.GEMMA)
                     self.assertEqual(model.text_only, "12B" in pack.name)
@@ -156,6 +169,61 @@ class CompatibilityTests(unittest.TestCase):
                 if model.family == c.FN:
                     self.assertTrue(c.check(model, "0.6.2", 1, "gpu0", "nvfp4").error)
                     self.assertFalse(c.check(model, "0.7.3", 2, "split", "nvfp4").error)
+
+    def test_0100_embedded_vision_and_manual_config(self):
+        for arch, family, quant, mode, kv, spec in (
+                ("museglimmer", c.MUSE, "NVFP4", "split", "nvfp4", "16"),
+                ("mistral5", c.MISTRAL, "MXFP4", "peer", "int8", "4")):
+            meta = {"general.architecture": arch}
+            write_pack(self.path, {"gguf_kv": meta}, projector=True)
+            self.assertTrue(c.identify(self.path).text_only)
+            self.assertIn("текст", c.check(c.identify(self.path), "0.10.0", 1, None, vision="dynamic").error)
+            meta[arch + ".vision.block_count"] = 50
+            write_pack(self.path, {"gguf_kv": meta})
+            model = c.identify(self.path)
+            self.assertEqual(model, c.Model(family, quant, True))
+            self.assertFalse(launcher.ple_available(self.path))
+            for flag, problem in (("--vision 1", "dynamic"), ("--ple-io ram", "PLE"),
+                                  ("--kv q4_0", "q4_0"), ("--max-context 1048577", "1M"),
+                                  ("--resident-experts", "resident-experts"), ("--suffix-draft 0", "suffix-draft")):
+                args = SimpleNamespace(manual=manual_args.parse("--gpu 0 " + flag), version="0.10.0")
+                with self.assertRaisesRegex(ValueError, problem):
+                    lab.compatible_specs(args, [(self.path, "gpu0", "on", 32)], self.cards)
+            flags = f"--gpu 1,0 --gpu-mode {mode} --kv {kv} --vision dynamic --max-context 1048576 --spec {spec}"
+            args = SimpleNamespace(manual=manual_args.parse(flags), version="0.10.0")
+            run = (self.path, mode, "on", 1024)
+            self.assertEqual(lab.compatible_specs(args, [run], self.cards), [run])
+            entry = lab.config_for(args, run, 8080, "1,0")["models"][0]
+            self.assertEqual((entry["gpu"], entry["gpu-mode"], entry["vision"], entry["kv"]),
+                             ("1,0", mode, "dynamic", kv))
+            self.assertEqual(args.manual.extra, ["--spec", spec])
+
+    def test_0100_limits_and_regressions(self):
+        for family, mode, limit in ((c.MUSE, "split", 8), (c.MISTRAL, "peer", 6),
+                                    ("DeepSeek", "peer", 5), ("Hy4", "peer", 4), ("ERNIE", "peer", 6)):
+            model = c.Model(family, "", True)
+            self.assertFalse(c.check(model, "0.10.0", limit, mode, "fp8").error)
+            self.assertTrue(c.check(model, "0.10.0", limit+1, mode, "fp8").error)
+        self.assertIn("0.10.0", c.check(c.Model(c.MUSE, "", True), "0.9.0", 1, None).error)
+        for family in (c.Q4, c.FN):
+            model = c.Model(family, "NVFP4", True)
+            self.assertNotIn("q4_0", c.check(model, "0.10.0", 2, "split").formats)
+            self.assertFalse(c.check(model, "0.10.0", 2, "split", "nvfp4").error)
+        for quant in ("STQ", "EXL3"):
+            for mode in ("peer", "split"):
+                self.assertTrue(c.check(c.Model(c.Q4, quant, True), "0.10.0", 2, mode).error)
+        self.assertTrue(c.check(c.Model(c.DENSE, "", True), "0.10.0", 2, "peer", "nvfp4", 32768).error)
+        self.assertTrue(c.check(c.Model(c.Q36, "", True), "0.10.0", 2, "peer").error)
+        self.assertTrue(c.check(c.Model(c.GEMMA, "", True), "0.10.0", 2, "split").error)
+        self.assertFalse(c.check(c.Model("Hy4", "", True), "0.10.0", 2, "split", "f32").error)
+        dense = c.Model(c.DENSE, "", True)
+        self.assertIn("yarn", c.check(dense, "0.10.0", 1, None, "int8", 524288).error)
+        flags = ("--rope-scaling", "yarn", "--rope-scale", "2")
+        self.assertFalse(c.check(dense, "0.10.0", 1, None, "int8", 524288, flags).error)
+        ernie = lab.configuration(Path("ERNIE-5.5-Flash-Preview-MXFP4.basalt"), "peer", "off", 32, 8080,
+                                  version="0.10.0")
+        self.assertNotIn("max-running", ernie["models"][0])
+        self.assertEqual(ernie["models"][0]["kv"], "fp8")
 
     def test_gemma_projector_and_cli(self):
         args = SimpleNamespace(manual=None, version="0.7.3", kv=None)

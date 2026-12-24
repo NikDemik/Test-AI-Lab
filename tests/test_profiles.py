@@ -20,7 +20,7 @@ class ConfigurationTests(unittest.TestCase):
                                     (QWEN, "gpu0", "0"), (QWEN, "gpu1", "1"), (QWEN, "peer", "1")]:
             for enabled in ("off", "on"):
                 with self.subTest(model=model, mode=mode, vision=enabled):
-                    for version in ("0.7.3", "0.8.0"):
+                    for version in ("0.7.3", "0.8.0", "0.10.0"):
                         cfg = lab.configuration(Path(model), mode, enabled, 32, 8080, version=version)
                         self.assertEqual(cfg["models"][0]["vision"], target if enabled == "on" else "off")
                         self.assertNotIn("resident-budget-gib", cfg["engine"])
@@ -56,6 +56,42 @@ class ProfileTests(unittest.TestCase):
         app = self.app
         app.model.set(next(k for k, v in app.model_paths.items() if Path(v) == path))
         app.select_model()
+
+    def test_decode_tab_and_comparison(self):
+        app = self.app
+        app.tabs.select(app.decode)
+        app.decode.entries["inputs"].set("1K, 4K")
+        app.decode.checks["modes"]["peer"].set(True)
+        app.sync()
+        self.assertEqual(app.decode.schedule().measurements, 20)
+        app.save_profile()
+        app.models.set(str(self.base))
+        app.scan()
+        self.select(Path("qwen") / QWEN)
+        self.assertEqual(app.decode.settings()["modes"], "gpu0")
+        self.select(Path("ink") / INK)
+        self.assertEqual(app.decode.settings()["modes"], "gpu0,peer")
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        other = launcher.Launcher(window)
+        self.assertEqual(other.decode.settings(), app.decode.settings())
+        result = dict(valid=2, repeats=2, window=8192, decode=40, status="ok", task="story", output=512,
+                      model=INK, cards="GPU 0", ram=64, version="0.8.0", series="a", group=1, error="")
+        app.event(dict(event="decode_start", folder=str(self.base), total=4))
+        for i, speed in enumerate((40, 60), 1):
+            app.event(dict(event="decode_row", row=dict(result, decode=speed), done=i*2, total=4))
+        self.assertEqual(app.compare.tree.set("1", "delta"), "+50.0")
+        app.compare.choose()
+        self.assertEqual(app.compare.tree.set("0", "delta"), "-33.3")
+        app.running_decode = True
+        app.finished(0)
+        self.assertEqual(app.tabs.select(), str(app.compare))
+        app.compare.clear()
+        self.assertFalse(app.compare.tree.get_children())
+        app.tabs.select(app.decode)
+        app.decode.entries["inputs"].set("8K")
+        app.sync()
+        self.assertTrue(app.action.instate(["disabled"]))
 
     def test_switch_save_and_reload(self):
         app = self.app
@@ -171,6 +207,47 @@ class ProfileTests(unittest.TestCase):
         self.select(Path(image.name))
         self.assertEqual(app.options()["flags"], flags)
 
+    def test_0100_profiles_flags_and_restore(self):
+        app = self.app
+        muse = self.base / "Muse-Glimmer-1.5-30B-NVFP4.basalt"
+        mistral = self.base / "Mistral-5-Nano-Preview-MXFP4.basalt"
+        muse.touch()
+        mistral.touch()
+        app.engine.set("basalt-v0.10.0")
+        app.use_download(self.base, muse, False)
+        self.assertEqual(tuple(app.kv_box["values"]), ("fp16", "int8", "fp8", "nvfp4"))
+        app.gpu[1].set(True)
+        app.kv.set("nvfp4")
+        app.vision_box.invoke()
+        app.manual.set(True)
+        app.switch_editor()
+        app.flags.insert("end", " --spec 16")
+        app.sync()
+        flags = app.options()["flags"]
+        self.assertIn("--gpu 0,1 --gpu-mode split", flags)
+        self.assertIn("--kv nvfp4 --vision dynamic", flags)
+        self.assertNotIn("--resident-experts", flags)
+        self.assertNotIn("--ple-io", flags)
+        app.save_profile()
+        self.select(Path(mistral.name))
+        self.assertEqual(app.options()["gpu"], [0])
+        self.assertEqual(app.options()["flags"], "")
+        self.assertEqual(app.kv.get(), "fp8")
+        app.gpu[1].set(True)
+        app.sync()
+        self.assertEqual(app.mode.get(), "Peer")
+        app.mode.set("Split")
+        app.sync()
+        self.assertTrue(app.action.instate(["disabled"]))
+        self.assertIn("Peer", app.compat_label["text"])
+        self.select(Path(muse.name))
+        self.assertEqual(app.options()["flags"], flags)
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        restored = launcher.Launcher(window)
+        self.assertEqual(restored.options()["flags"], flags)
+        self.assertEqual(restored.options()["engine"], "basalt-v0.10.0")
+
     def test_adaptation_control(self):
         app = self.app
         engine = self.base / "engine"
@@ -205,10 +282,9 @@ class ProfileTests(unittest.TestCase):
 
     def test_manual_help_matches_selected_engine(self):
         from tkinter.scrolledtext import ScrolledText
-        guide = (lab.ROOT / "manual-parameters-0.8.0.txt").read_text(encoding="utf-8")
-        revision = next(line for line in guide.splitlines() if line.startswith("Версия справки "))
-        self.assertRegex(revision, r"^Версия справки \d+\.\d+(?:\.\d+)? · \d{2}\.\d{2}\.\d{4}$")
-        for version in ("0.8.0", "0.7.3"):
+        guides = {v: (lab.ROOT / f"manual-parameters-{v}.txt").read_text(encoding="utf-8")
+                  for v in ("0.8.0", "0.10.0")}
+        for version in ("0.8.0", "0.10.0", "0.7.3"):
             engine = self.base / ("basalt-v" + version)
             docs = engine / "docs/configuration"
             docs.mkdir(parents=True)
@@ -220,13 +296,18 @@ class ProfileTests(unittest.TestCase):
             self.app.help_button.invoke()
             dialog = next(w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)
                           and w.title().startswith("Параметры Basalt "))
-            suffix = " · " + revision if version == "0.8.0" else ""
+            suffix = ""
+            if version in guides:
+                revision = next(line for line in guides[version].splitlines() if line.startswith("Версия справки "))
+                self.assertRegex(revision, r"^Версия справки \d+\.\d+(?:\.\d+)? · \d{2}\.\d{2}\.\d{4}$")
+                suffix = " · " + revision
             self.assertEqual(dialog.title(), "Параметры Basalt " + version + suffix)
             box = next(w for frame in dialog.winfo_children() for w in frame.winfo_children()
                        if isinstance(w, ScrolledText))
             content = box.get("1.0", "end")
             self.assertIn("Reference " + version, content)
-            self.assertEqual(guide in content, version == "0.8.0")
+            for v, guide in guides.items():
+                self.assertEqual(guide in content, version == v)
             self.assertEqual(self.app.options()["flags"], before)
             dialog.destroy()
 

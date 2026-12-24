@@ -51,9 +51,9 @@ class EngineTests(unittest.TestCase):
         wrong["assets"][0]["browser_download_url"] += "?override"
         empty = release("0.9.8")
         empty["assets"][0]["digest"] = None
-        rows = [release("0.7.3"), release("0.7.10"), wrong, empty,
+        rows = [release("0.7.3"), release("0.7.10"), release("0.9.0"), release("0.10.0"), wrong, empty,
                 dict(release("1.0.0"), draft=True), dict(release("1.1.0"), prerelease=True)]
-        self.assertEqual([r.version for r in em.catalog(rows)], ["0.7.10", "0.7.3"])
+        self.assertEqual([r.version for r in em.catalog(rows)], ["0.10.0", "0.9.0", "0.7.10", "0.7.3"])
         with self.assertRaises(ValueError):
             em.GitHubRedirect().redirect_request(None, None, None, None, None, "http://example.org/a")
 
@@ -207,7 +207,8 @@ source = { registry = "https://pypi.org/simple" }
         app.activate_engine(old)
         app.profiles["saved"] = {"engine":str(old)}
         dialog = EngineDialog(app, True)
-        self.assertEqual(dialog.release.get(), "0.8.0")
+        self.assertEqual(dialog.release.get(), "0.10.0")
+        self.assertIn("0.8.0", dialog.items)
         self.assertIn("0.7.3", dialog.items)
 
         def wait():

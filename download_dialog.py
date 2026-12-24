@@ -113,6 +113,12 @@ class DownloadDialog:
                 hint += " · 16 ГБ видеопамяти недостаточно"
             self.note.configure(text=f"{hint} · одна видеокарта · Basalt 0.6.0+")
             self.note.grid()
+        elif self.family.get() == "Muse Glimmer 1.5 30B":
+            self.note.configure(text="Basalt 0.10.0+ · одна карта или Split · зрение dynamic")
+            self.note.grid()
+        elif self.family.get() == "Mistral 5 Nano":
+            self.note.configure(text="Basalt 0.9.0+ · одна карта или Peer · зрение dynamic")
+            self.note.grid()
         else:
             self.note.grid_remove()
         try:

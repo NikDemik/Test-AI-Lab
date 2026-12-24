@@ -15,12 +15,13 @@ import webbrowser
 import lab
 import compatibility
 import manual_args
+from decode_ui import Comparison, DecodeTab
 from benchmark_results import BenchmarkResults, read_summary
 from download_dialog import DownloadDialog
 from engine_dialog import EngineDialog
 import engine_manager as em
 
-VERSION = "1.2"
+VERSION = "1.4"
 APP_ID = "TestAILab.Launcher"
 ICON = lab.ROOT / "test-ai-lab.ico"
 
@@ -41,7 +42,7 @@ ACCENT, INK, SOFT, EDGE = "#086454", "#172b34", "#526773", "#d9e2e4"
 
 def ple_available(model):
     family = compatibility.identify(model).family
-    return bool(model) and family in ("", compatibility.Q4, "DeepSeek", "Hy4")
+    return bool(model) and (not family or family in compatibility.PLE_FAMILIES)
 
 
 def sibling_engines(path):
@@ -59,7 +60,7 @@ def context_size(text):
     return int(match[1])
 
 
-def command(options, output):
+def command(options, output, *, decode=False):
     models = Path(options["models"])
     model = models / options["file"]
     engine = Path(options["engine"])
@@ -69,14 +70,16 @@ def command(options, output):
         raise ValueError("Выберите файл .basalt из списка моделей.")
     gpu = options["gpu"]
     manual = options.get("manual", False)
-    if not manual and gpu not in ([0], [1], [0, 1]):
+    if not decode and not manual and gpu not in ([0], [1], [0, 1]):
         raise ValueError("Выберите хотя бы одну видеокарту.")
-    suite = SUITES[options["suite"]] if options["benchmark"] else None
-    stage = "serve" if not suite else "probe" if suite == "probe" else "test"
+    suite = SUITES[options["suite"]] if not decode and options["benchmark"] else None
+    stage = "decode" if decode else "serve" if not suite else "probe" if suite == "probe" else "test"
     cmd = [str(Path(sys.executable).with_name("python.exe")), "-B", "-X", "utf8", "-u",
            str(lab.ROOT / "lab.py"), stage, "--models", str(models), "--model", options["file"],
            "--engine", str(engine), "--out", str(output),
            "--ram", str(round(lab.memory()["total_mib"] / 1024))]
+    if decode:
+        return cmd + ["--decode-settings", json.dumps(options["decode"], separators=(",", ":"))]
     if manual:
         flags = options["flags"]
         parsed = manual_args.parse(flags)
@@ -85,7 +88,8 @@ def command(options, output):
         cmd.append("--manual-args=" + flags)
     else:
         mode = "gpu" + str(gpu[0]) if len(gpu) == 1 else options["mode"].lower()
-        cmd += ["--mode", mode, "--kv", options.get("kv", "int8"), "--contexts", str(context_size(options["context"])),
+        cmd += ["--mode", mode, "--kv", options.get("kv") or compatibility.identify(model).default_kv,
+                "--contexts", str(context_size(options["context"])),
                 "--vision", "on" if options["vision"] else "off"]
         if ple_available(model):
             cmd += ["--ple-io", options.get("ple_io", "direct")]
@@ -115,6 +119,8 @@ def profile_settings(settings):
     profile = {k: v for k, v in settings.items() if k not in ("models", "file")}
     if "--api-key" in profile.get("flags", ""):
         profile.update(flags="", manual=False)
+    if "--api-key" in str(profile.get("decode", {})):
+        profile.pop("decode")
     return profile
 
 
@@ -237,6 +243,7 @@ class Launcher:
     def __init__(self, root):
         self.root = root
         self.proc = None
+        self.running_decode = False
         self.folder = OUTPUT
         self.pending = queue.Queue()
         self.stopping = self.closing = False
@@ -293,8 +300,8 @@ class Launcher:
             r.iconbitmap(str(ICON))
         r.configure(bg="white")
         scale = r.winfo_fpixels("1i") / 96
-        r.minsize(round(720 * scale), round(600 * scale))
-        r.geometry(f"{round(772 * scale)}x{round(646 * scale)}")
+        r.minsize(round(840 * scale), round(680 * scale))
+        r.geometry(f"{round(932 * scale)}x{round(724 * scale)}")
         font = ("Segoe UI", 10)
         r.option_add("*TCombobox*Listbox.font", font)
         style = ttk.Style(r)
@@ -303,7 +310,11 @@ class Launcher:
         style.configure("TLabel", background="white")
         style.configure("Hint.TLabel", foreground=SOFT, font=("Segoe UI", 9))
         style.configure("Bold.TLabel", font=("Segoe UI Semibold", 10))
+        style.configure("TNotebook.Tab", padding=(16, 6), font=("Segoe UI Semibold", 10))
+        style.map("TNotebook.Tab", background=[("selected", "#dcf4ea")], foreground=[("selected", ACCENT)])
+        style.configure("Treeview", rowheight=round(26*scale))
         style.configure("TCheckbutton", padding=(0, 4), indicatorbackground="white", indicatormargin=6)
+        style.configure("Decode.TCheckbutton", padding=(0, 1), indicatormargin=4)
         style.map("TCheckbutton", background=[("active", "white")],
                   indicatorbackground=[("selected", ACCENT)], indicatorforeground=[("selected", "white")])
         for kind in ("TCombobox", "TEntry"):
@@ -328,10 +339,10 @@ class Launcher:
 
     def build(self):
         r = self.root
-        body = ttk.Frame(r, padding=(24, 16, 24, 18))
+        body = ttk.Frame(r, padding=(24, 10, 24, 10))
         body.pack(fill="both", expand=True)
         head = ttk.Frame(body)
-        head.pack(fill="x", pady=(0, 12))
+        head.pack(fill="x", pady=(0, 6))
         logo = tk.Canvas(head, width=36, height=36, highlightthickness=0, bg="white")
         logo.pack(side="left")
         for y, color in [(20, "#064b41"), (13, "#108274"), (6, "#29ad91")]:
@@ -345,7 +356,7 @@ class Launcher:
         self.state_label = ttk.Label(head, textvariable=self.status, foreground=ACCENT, style="Bold.TLabel")
         self.state_label.pack(side="right")
         rail = ttk.Frame(body, height=4)
-        rail.pack(fill="x", pady=(0, 12))
+        rail.pack(fill="x", pady=(0, 6))
         self.progress = ttk.Progressbar(rail, style="Run.Horizontal.TProgressbar")
         self.progress.place(relwidth=1, relheight=1)
 
@@ -370,7 +381,11 @@ class Launcher:
         self.field(ttk.Button(paths, text="Обновить", command=self.scan)).grid(
             row=2, column=2, padx=(8, 0), sticky="ew")
 
-        tk.Frame(body, height=1, bg=EDGE).pack(fill="x", pady=14)
+        main = body
+        self.tabs = ttk.Notebook(main)
+        self.tabs.pack(fill="both", expand=True, pady=(6, 6))
+        body = ttk.Frame(self.tabs, padding=(12, 8))
+        self.tabs.add(body, text="Модель и контекст")
         cards = ttk.Frame(body)
         cards.pack(fill="x")
         self.manual_check = self.field(ttk.Checkbutton(cards, text="Указать параметры вручную",
@@ -441,6 +456,12 @@ class Launcher:
         self.compat_label = ttk.Label(body, style="Hint.TLabel", wraplength=round(664 * body.winfo_fpixels("1i") / 96))
         self.compat_label.pack(anchor="w", pady=(1, 8))
 
+        self.decode = DecodeTab(self.tabs, self)
+        self.compare = Comparison(self.tabs, OUTPUT)
+        self.tabs.add(self.decode, text="Decode Benchmark")
+        self.tabs.add(self.compare, text="Сравнение")
+        self.tabs.bind("<<NotebookTabChanged>>", self.sync)
+        body = main
         footer = ttk.Frame(body)
         footer.pack(side="bottom", fill="x", pady=(0, 0))
         self.output = ttk.Button(footer, text="Результаты", command=self.open_folder)
@@ -453,8 +474,8 @@ class Launcher:
         self.action = ttk.Button(footer, style="Run.TButton", command=self.toggle)
         self.action.pack(side="right")
         panel = tk.Frame(body, bg="#14262e", padx=12, pady=9)
-        panel.pack(fill="both", expand=True, pady=(0, 14))
-        self.log = tk.Text(panel, height=4, wrap="word", font=("Consolas", 10), bg="#14262e",
+        panel.pack(fill="both", expand=True, pady=(0, 6))
+        self.log = tk.Text(panel, height=2, wrap="word", font=("Consolas", 10), bg="#14262e",
                            fg="#d0e6e2", relief="flat", highlightthickness=0, state="disabled")
         scroll = ttk.Scrollbar(panel, command=self.log.yview)
         scroll.pack(side="right", fill="y")
@@ -574,13 +595,14 @@ class Launcher:
             self.engine.set(profile.get("engine", self.engine.get()))
             for i, var in enumerate(self.gpu):
                 var.set(i in profile.get("gpu", [0]))
-            self.dual = profile.get("mode", "Split")
+            model = compatibility.identify(Path(self.models.get()) / (filename or ""))
+            self.dual = profile.get("mode", "Peer" if model.family == compatibility.MISTRAL else "Split")
             self.mode.set(self.dual)
             self.context.set(profile.get("context", "8K"))
-            model = compatibility.identify(Path(self.models.get()) / (filename or ""))
             version = compatibility.folder_version(self.engine.get())
             defaults = compatibility.check(model, version, sum(v.get() for v in self.gpu), self.dual.lower())
             self.kv.set(profile.get("kv", defaults.formats[0]))
+            self.decode.restore(profile.get("decode"), defaults.formats[0])
             ple = profile.get("ple_io")
             self.ple_io.set(ple if ple in manual_args.PLE_MODES else "direct")
             self.vision.set(profile.get("vision", False))
@@ -629,9 +651,11 @@ class Launcher:
             window = context_size(self.context.get()) * 1024
         except ValueError:
             window = 8192
+        defaults = lab.launch_defaults(compatibility.identify(model), compatibility.folder_version(self.engine.get()))
+        lines = [" ".join(f"--{key}" if value is True else f"--{key} {value}" for key, value in group.items())
+                 for group in defaults]
         text = (f"--gpu {','.join(gpu)}{mode} --max-context {window} --kv {self.kv.get()}{ple} --vision {vision}\n"
-                "--max-running 1 --reasoning-effort none --fit-max-tokens\n"
-                "--resident-experts --ram-reserve-mib 1024")
+                + "\n".join(lines))
         self.flags.delete("1.0", "end")
         self.flags.insert("1.0", text)
         self.flags.focus_set()
@@ -676,7 +700,7 @@ class Launcher:
                    "--max-context 32768 задаёт окно в токенах. --max-tokens 512 ограничивает ответ в тестах.\n"
                    "--ple-io direct читает таблицу PLE с SSD, --ple-io ram загружает её целиком в ОЗУ.\n"
                    "Для обычного сервера лимит ответа задаётся клиентом.\n\n"
-                   "Пример для двух карт\n--gpu 0,1 --gpu-mode peer --kv int8 --max-context 32768 --vision 1\n\n")
+                   "Пример для Qwen4 NVFP4 на двух картах\n--gpu 0,1 --gpu-mode peer --kv int8 --max-context 32768 --vision 1\n\n")
         if guide:
             box.insert("end", guide + "\n\n")
         directory = engine / "docs/configuration"
@@ -694,6 +718,9 @@ class Launcher:
         messagebox.showinfo("LLM Context Benchmark RU", lab.benchmark_help() +
                             "\n\nПосле установки нажмите «Обновить» в строке модели.", parent=self.root)
         self.sync()
+
+    def is_decode(self):
+        return self.tabs.select() == str(self.decode)
 
     def sync(self, *_):
         if self.proc or self.restoring:
@@ -778,8 +805,13 @@ class Launcher:
             else:
                 button.pack_forget()
         action = "Запустить тест" if testing else "Запустить модель"
+        if self.is_decode():
+            good = self.decode.refresh() and not self.scan_timer
+            action = "Запустить серию"
         if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
             action = "Выбрать движок…"
+        if self.tabs.select() == str(self.compare):
+            action, good = "К настройкам Decode", True
         self.action.configure(text=action,
                               style="Run.TButton", state="normal" if good else "disabled")
         self.save_button.configure(state="normal" if self.current_key and not self.scan_timer else "disabled")
@@ -791,7 +823,8 @@ class Launcher:
                     mode=self.mode.get() if self.mode.get() in ("Split", "Peer") else self.dual,
                     context=self.context.get(), kv=self.kv.get(), ple_io=self.ple_io.get(), vision=self.vision.get(),
                     benchmark=self.benchmark.get(), suite=self.suite.get(), adapt_prompts=self.adapt_prompts.get(),
-                    manual=self.manual.get(), flags=self.flags.get("1.0", "end-1c").strip())
+                    manual=self.manual.get(), flags=self.flags.get("1.0", "end-1c").strip(),
+                    decode=self.decode.settings())
 
     def open_folder(self):
         try:
@@ -803,12 +836,17 @@ class Launcher:
         if self.proc:
             self.stop()
             return
+        if self.tabs.select() == str(self.compare):
+            self.tabs.select(self.decode)
+            return
         if not (Path(self.engine.get()) / "bin/basalt.exe").is_file():
             self.manage_engine(True)
             return
         settings = self.options()
         try:
-            cmd = command(settings, OUTPUT)
+            if self.is_decode() and not self.decode.refresh():
+                return
+            cmd = command(settings, OUTPUT, decode=self.is_decode())
             self.proc = subprocess.Popen(cmd, cwd=lab.ROOT, env=dict(os.environ, TEST_AI_LAB_GUI="1"),
                                          creationflags=subprocess.CREATE_NO_WINDOW,
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -817,6 +855,7 @@ class Launcher:
             self.write(f"Ошибка запуска · {exc}")
             self.status.set("Проверьте параметры")
             return
+        self.running_decode = self.is_decode()
         self.write("Запуск Basalt…", clear=True)
         self.save_profile()
         self.folder = OUTPUT
@@ -854,7 +893,18 @@ class Launcher:
     def event(self, data):
         if self.stopping:
             return
-        if data["event"] == "starting":
+        if data["event"] == "decode_start":
+            self.folder = Path(data["folder"])
+            self.output.configure(state="normal")
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+        elif data["event"] in ("decode_row", "decode_progress"):
+            self.progress.configure(value=100 * data["done"] / data["total"])
+            self.status.set(f"Decode  {data['done']} / {data['total']}")
+            if "row" in data:
+                self.compare.add(data["row"])
+        elif data["event"] == "starting":
+            self.status.set("Загрузка модели…")
             self.folder = Path(data["folder"])
             self.output.configure(state="normal")
         elif data["event"] == "ready":
@@ -875,6 +925,8 @@ class Launcher:
         self.browser.configure(state="disabled")
         if self.stopping:
             text = "Остановлено"
+        elif self.running_decode:
+            text = "Серия завершена" if not code else "Есть ошибки или неполные замеры"
         elif self.result and self.result.get("context_errors"):
             text = f"Превышен контекст · {self.result['context_errors']} из {self.result['cases']}"
         elif code:
@@ -889,6 +941,9 @@ class Launcher:
         self.write(text)
         for widget, state in self.inputs:
             widget.configure(state=state)
+        if self.running_decode and self.compare.rows and not self.closing:
+            self.tabs.select(self.compare)
+        self.running_decode = False
         self.sync()
         if not (self.stopping or self.closing) and self.result and self.result.get("stage") == "bench":
             path = self.folder / "overall_summary.json"

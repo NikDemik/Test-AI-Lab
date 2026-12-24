@@ -83,7 +83,7 @@ class GitHubRedirect(request.HTTPRedirectHandler):
 
 
 def connect(url):
-    req = request.Request(url, headers={"User-Agent": "Test-AI-Lab/1.2"})
+    req = request.Request(url, headers={"User-Agent": "Test-AI-Lab/1.0"})
     return request.build_opener(GitHubRedirect()).open(req, timeout=30)
 
 

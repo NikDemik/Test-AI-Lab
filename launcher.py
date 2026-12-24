@@ -23,7 +23,7 @@ from engine_dialog import EngineDialog
 from ui import ACCENT, INK, SOFT, EDGE, FONT, MONO, SIZE, Navigation, Viewport, style_window
 import engine_manager as em
 
-VERSION = "1.5"
+VERSION = "1.0"
 APP_ID = "TestAILab.Launcher"
 ICON = lab.ROOT / "test-ai-lab.ico"
 
